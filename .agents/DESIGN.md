@@ -28,7 +28,7 @@ The proxy operates in two primary modes depending on whether it receives plain H
    - On startup, a root CA is loaded or generated in `--ca-dir` (default `~/.config/impersonate-proxy`; clients trust `ca.crt` via `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`).
    - Upon receiving a `CONNECT` request, the proxy accepts the tunnel, dynamically generates a fake certificate signed by the Root CA for the requested domain (e.g. `example.com`), and performs a TLS handshake with the client.
    - The decrypted requests inside the secure tunnel are read, and the proxy forwards them using `curl_cffi` with browser TLS fingerprinting to the upstream server.
-   - If the root CA fails to initialize or trust store installation fails, the proxy falls back to a raw TCP tunnel (relaying raw bytes back and forth) without TLS impersonation.
+   - If the root CA fails to initialize, startup fails closed (`CAInitError`, exit 1); `CONNECT` also refuses with `503` if `ca_key` is unset (never falling back to an un-impersonated raw tunnel). Explicit `--raw-tunnel-host` tunnels honor `--upstream-proxy` via HTTP/HTTPS `CONNECT` and refuse unsupported proxy schemes (`502`) rather than bypassing the upstream proxy with direct connections.
 
 3. **Header Delegation Philosophy**:
    - Rather than manually replicating browser headers in Python, the proxy delegates header generation directly to `curl-impersonate` / `curl_cffi`.

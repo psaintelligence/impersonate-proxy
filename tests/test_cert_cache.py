@@ -2,10 +2,11 @@
 
 import os
 import tempfile
+from unittest.mock import patch
 
 import pytest
 
-from impersonate_proxy.cert_manager import _load_ca_files, get_cert_for_host, init_ca
+from impersonate_proxy.cert_manager import CAInitError, _load_ca_files, get_cert_for_host, init_ca
 from impersonate_proxy.context import ProxyConfig, ProxyContext
 
 
@@ -144,3 +145,51 @@ class TestInitCaConcurrency:
             assert ctx.ca_key is not None
             assert ctx.ca_cert is not None
             assert not os.path.exists(claim_path)
+
+
+class TestInitCaFailClosed:
+    def test_permission_denied_reading_existing_ca_raises_without_creating_claim(self):
+        """PermissionError on existing ca.key must raise CAInitError directly, not try to regenerate."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            key_path = os.path.join(tmpdir, "ca.key")
+            cert_path = os.path.join(tmpdir, "ca.crt")
+            with open(key_path, "wb") as f:
+                f.write(b"dummy")
+            with open(cert_path, "wb") as f:
+                f.write(b"dummy")
+
+            ctx = ProxyContext(ProxyConfig())
+            with (
+                patch("builtins.open", side_effect=PermissionError(13, "Permission denied", key_path)),
+                patch("os.open") as mock_os_open,
+                pytest.raises(CAInitError, match="readable/writable by this user"),
+            ):
+                init_ca(ctx, tmpdir)
+
+            mock_os_open.assert_not_called()
+            assert ctx.ca_key is None
+            assert ctx.ca_cert is None
+
+    def test_permission_denied_creating_claim_raises_ca_init_error(self):
+        """PermissionError creating .generate-claim must fail closed with CAInitError."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            claim_path = os.path.join(tmpdir, ".generate-claim")
+            ctx = ProxyContext(ProxyConfig())
+            with (
+                patch("os.open", side_effect=PermissionError(13, "Permission denied", claim_path)),
+                pytest.raises(CAInitError, match="Permission denied"),
+            ):
+                init_ca(ctx, tmpdir)
+            assert ctx.ca_key is None
+
+    def test_main_exits_nonzero_on_ca_init_error(self):
+        """CLI entrypoint must exit non-zero when CA initialization fails."""
+        from impersonate_proxy.main import main
+
+        with (
+            patch("sys.argv", ["impersonate-proxy"]),
+            patch("impersonate_proxy.cert_manager.init_ca", side_effect=CAInitError("no perms")),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            main()
+        assert exc_info.value.code == 1

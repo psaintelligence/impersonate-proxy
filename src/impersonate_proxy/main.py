@@ -476,33 +476,36 @@ def main() -> None:
 
     configure_logging(debug=args.debug, log_format=args.log_format)
 
-    run(
-        host=args.host,
-        port=args.port,
-        impersonate=args.impersonate,
-        ca_dir=args.ca_dir,
-        header_mode=header_mode,
-        strip_client_leak_headers=args.strip_client_leak_headers,
-        debug=args.debug,
-        quiet=args.quiet,
-        upstream_proxy=args.upstream_proxy,
-        session_pool_max=args.session_pool_max,
-        connect_timeout=args.connect_timeout,
-        read_timeout=args.read_timeout,
-        fingerprint_real=args.fingerprint_real,
-        max_body_size=args.max_body_size,
-        tunnel_idle_timeout=args.tunnel_idle_timeout,
-        block_hosts=block_hosts,
-        raw_tunnel_hosts=raw_tunnel_hosts,
-        block_private_ips=args.block_private_ips,
-        dns=args.dns,
-        log_format=args.log_format,
-        proxy_auth=args.proxy_auth,
-        allow_from=allow_from,
-        stats_port=args.stats_port,
-        max_threads=args.max_threads,
-        reload_sources=reload_sources,
-    )
+    try:
+        run(
+            host=args.host,
+            port=args.port,
+            impersonate=args.impersonate,
+            ca_dir=args.ca_dir,
+            header_mode=header_mode,
+            strip_client_leak_headers=args.strip_client_leak_headers,
+            debug=args.debug,
+            quiet=args.quiet,
+            upstream_proxy=args.upstream_proxy,
+            session_pool_max=args.session_pool_max,
+            connect_timeout=args.connect_timeout,
+            read_timeout=args.read_timeout,
+            fingerprint_real=args.fingerprint_real,
+            max_body_size=args.max_body_size,
+            tunnel_idle_timeout=args.tunnel_idle_timeout,
+            block_hosts=block_hosts,
+            raw_tunnel_hosts=raw_tunnel_hosts,
+            block_private_ips=args.block_private_ips,
+            dns=args.dns,
+            log_format=args.log_format,
+            proxy_auth=args.proxy_auth,
+            allow_from=allow_from,
+            stats_port=args.stats_port,
+            max_threads=args.max_threads,
+            reload_sources=reload_sources,
+        )
+    except cert_manager.CAInitError:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

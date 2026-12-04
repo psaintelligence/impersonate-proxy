@@ -9,6 +9,7 @@ import ipaddress
 import logging
 import select
 import socket
+import ssl
 import threading
 import time
 import urllib.parse
@@ -313,18 +314,82 @@ def get_client_netblock(ip_str: str) -> str:
         return ip_str
 
 
-def raw_tunnel(ctx: ProxyContext, client_sock: socket.socket, host: str, port: int) -> None:
-    """Relay bytes between client and upstream without inspection."""
-    logger.info(f"Establishing raw tunnel to: {ctx.show_identifying(f'{host}:{port}')}")
+def _open_raw_tunnel_upstream(ctx: ProxyContext, host: str, port: int) -> socket.socket:
+    """Open the upstream TCP socket for a raw tunnel, honoring ``upstream_proxy``.
+
+    When ``upstream_proxy`` is configured, tunnels via HTTP ``CONNECT`` through
+    that proxy (``http://`` or ``https://``). Unsupported schemes (e.g. SOCKS)
+    raise ``ValueError`` rather than falling back to a direct connection.
+    """
+    upstream_proxy = ctx.config.upstream_proxy
+    if not upstream_proxy:
+        return socket.create_connection((host, port), timeout=ctx.config.connect_timeout)
+
+    parsed = urllib.parse.urlparse(upstream_proxy)
+    scheme = (parsed.scheme or "").lower()
+    proxy_host = parsed.hostname
+    if scheme not in ("http", "https") or not proxy_host:
+        raise ValueError(
+            f"Unsupported upstream proxy scheme {scheme!r} for raw tunnel "
+            "(only http:// and https:// CONNECT proxies are supported; refusing direct connection)"
+        )
+    proxy_port = parsed.port or (443 if scheme == "https" else 80)
+
+    sock: socket.socket = socket.create_connection((proxy_host, proxy_port), timeout=ctx.config.connect_timeout)
     try:
-        upstream = socket.create_connection((host, port), timeout=ctx.config.connect_timeout)
-    except Exception as e:
-        logger.error(f"Raw tunnel connect failed for {ctx.show_identifying(f'{host}:{port}')}: {e}")
-        return
+        if scheme == "https":
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=proxy_host)
+        authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        lines = [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]
+        if parsed.username is not None:
+            user = urllib.parse.unquote(parsed.username)
+            password = urllib.parse.unquote(parsed.password or "")
+            token = base64.b64encode(f"{user}:{password}".encode()).decode()
+            lines.append(f"Proxy-Authorization: Basic {token}")
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+
+        # buffering=0 avoids reading past the CONNECT response headers into tunnel payload bytes.
+        with sock.makefile("rb", buffering=0) as rfile:
+            status_line = rfile.readline(8193)
+            if not status_line:
+                raise OSError("Upstream proxy closed connection during CONNECT")
+            parts = status_line.decode("latin-1").strip().split(" ", 2)
+            if len(parts) < 2 or parts[1] != "200":
+                detail = status_line.decode("latin-1", errors="replace").strip()
+                raise OSError(f"Upstream proxy rejected CONNECT: {detail}")
+            while True:
+                hline = rfile.readline(8193)
+                if hline in (b"\r\n", b"\n", b""):
+                    break
+        return sock
+    except Exception:
+        with contextlib.suppress(Exception):
+            sock.close()
+        raise
+
+
+def raw_tunnel(
+    ctx: ProxyContext,
+    client_sock: socket.socket,
+    host: str,
+    port: int,
+    upstream: socket.socket | None = None,
+) -> None:
+    """Relay bytes between client and upstream without inspection."""
+    if upstream is None:
+        logger.info(f"Establishing raw tunnel to: {ctx.show_identifying(f'{host}:{port}')}")
+        try:
+            upstream = _open_raw_tunnel_upstream(ctx, host, port)
+        except Exception as e:
+            logger.error(f"Raw tunnel connect failed for {ctx.show_identifying(f'{host}:{port}')}: {e}")
+            return
     ctx.stats.record_request("raw_tunnel")
     try:
         while True:
-            readable, _, _ = select.select([client_sock, upstream], [], [], ctx.config.tunnel_idle_timeout)
+            if isinstance(upstream, ssl.SSLSocket) and upstream.pending() > 0:
+                readable: list[socket.socket] = [upstream]
+            else:
+                readable, _, _ = select.select([client_sock, upstream], [], [], ctx.config.tunnel_idle_timeout)
             if not readable:
                 logger.debug("Raw tunnel idle timeout reached; closing tunnel")
                 break
@@ -397,16 +462,29 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
         if not self.ctx.config.quiet:
             logger.info(f"CONNECT request from {netblock} to {host}")
 
-        self.send_response(200, "Connection established")
-        self.end_headers()
-
-        if self.ctx.ca_key is None or is_host_raw_tunnel(self.ctx, host):
-            reason = "raw-tunnel-host" if self.ctx.ca_key is not None else "no CA"
+        if is_host_raw_tunnel(self.ctx, host):
             if not self.ctx.config.quiet:
-                logger.info(f"CONNECT {self.ctx.show_identifying(f'{host}:{port}')} (raw tunnel, {reason})")
-            raw_tunnel(self.ctx, self.connection, host, port)
+                logger.info(f"CONNECT {self.ctx.show_identifying(f'{host}:{port}')} (raw tunnel, raw-tunnel-host)")
+            try:
+                upstream = _open_raw_tunnel_upstream(self.ctx, host, port)
+            except Exception as e:
+                logger.error(f"Raw tunnel connect failed for {self.ctx.show_identifying(f'{host}:{port}')}: {e}")
+                self.ctx.stats.record_upstream_failure()
+                self._reject_client(502, "Bad Gateway")
+                return
+            self.send_response(200, "Connection established")
+            self.end_headers()
+            raw_tunnel(self.ctx, self.connection, host, port, upstream=upstream)
             self.close_connection = True
             return
+
+        if self.ctx.ca_key is None:
+            logger.error(f"CONNECT refused for {self.ctx.show_identifying(f'{host}:{port}')}: MITM CA not initialized")
+            self._reject_client(503, "MITM CA not initialized")
+            return
+
+        self.send_response(200, "Connection established")
+        self.end_headers()
 
         try:
             ssl_ctx = get_cert_for_host(self.ctx, host)

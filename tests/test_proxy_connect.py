@@ -370,33 +370,104 @@ class TestHostBlocking:
             ctx.clear_session_pool()
 
 
-class TestRawTunnelFallback:
-    def test_connect_without_ca_falls_back_to_raw_tunnel(self):
-        """Without a CA the tunnel must still relay bytes (no impersonation)."""
+class TestRawTunnel:
+    def test_connect_without_ca_fails_closed_with_503(self):
+        """Without an initialized CA, CONNECT must fail closed (503) rather than raw-tunneling."""
         ctx = ProxyContext(ProxyConfig(ca_dir=None))
         ctx.ca_key = None
-
-        upstream = socket.socket()
-        upstream.bind(("127.0.0.1", 0))
-        upstream.listen(1)
-        upstream_port = upstream.getsockname()[1]
 
         server, proxy_url = start_proxy(ctx)
         port = int(proxy_url.rsplit(":", 1)[1])
         try:
+            with patch("socket.create_connection", wraps=socket.create_connection) as mock_conn:
+                raw = socket.create_connection(("127.0.0.1", port), timeout=10)
+                mock_conn.reset_mock()
+                raw.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                status, _ = _read_response(raw)
+                raw.close()
+                assert status == 503
+                mock_conn.assert_not_called()
+        finally:
+            server.shutdown()
+            ctx.clear_session_pool()
+
+    def test_raw_tunnel_chains_through_http_upstream_proxy(self):
+        """When upstream_proxy is set, raw_tunnel_hosts must CONNECT through it rather than directly."""
+        import base64
+        import threading
+
+        received_connect: list[bytes] = []
+        upstream_proxy_sock = socket.socket()
+        upstream_proxy_sock.bind(("127.0.0.1", 0))
+        upstream_proxy_sock.listen(1)
+        upstream_proxy_port = upstream_proxy_sock.getsockname()[1]
+
+        def _fake_upstream_proxy() -> None:
+            conn, _ = upstream_proxy_sock.accept()
+            try:
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    buf += chunk
+                received_connect.append(buf)
+                conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                payload = conn.recv(4096)
+                conn.sendall(b"via-upstream:" + payload)
+            finally:
+                conn.close()
+                upstream_proxy_sock.close()
+
+        t = threading.Thread(target=_fake_upstream_proxy, daemon=True)
+        t.start()
+
+        ctx = ProxyContext(
+            ProxyConfig(
+                upstream_proxy=f"http://alice:s3cret@127.0.0.1:{upstream_proxy_port}",
+                raw_tunnel_hosts=("pinned.example.com",),
+            )
+        )
+        server, proxy_url = start_proxy(ctx)
+        port = int(proxy_url.rsplit(":", 1)[1])
+        try:
             raw = socket.create_connection(("127.0.0.1", port), timeout=10)
-            raw.sendall(f"CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
-            _read_response(raw)
-            raw.sendall(b"ping-through-tunnel")
-            conn, _ = upstream.accept()
-            received = conn.recv(4096)
-            conn.sendall(b"pong")
-            conn.close()
-            upstream.close()
-            echoed = raw.recv(4096)
+            raw.sendall(b"CONNECT pinned.example.com:443 HTTP/1.1\r\nHost: pinned.example.com\r\n\r\n")
+            status, _ = _read_response(raw)
+            assert status == 200
+            raw.sendall(b"hello-tunnel")
+            reply = raw.recv(4096)
             raw.close()
-            assert received == b"ping-through-tunnel"
-            assert echoed == b"pong"
+            t.join(timeout=5)
+            assert reply == b"via-upstream:hello-tunnel"
+            assert received_connect
+            req_text = received_connect[0].decode("latin-1")
+            assert req_text.startswith("CONNECT pinned.example.com:443 HTTP/1.1\r\n")
+            expected_token = base64.b64encode(b"alice:s3cret").decode()
+            assert f"Proxy-Authorization: Basic {expected_token}" in req_text
+        finally:
+            server.shutdown()
+            ctx.clear_session_pool()
+
+    def test_raw_tunnel_rejects_unsupported_upstream_proxy_scheme(self):
+        """Unsupported upstream_proxy schemes (e.g. socks5://) must fail closed with 502, never direct."""
+        ctx = ProxyContext(
+            ProxyConfig(
+                upstream_proxy="socks5://127.0.0.1:1080",
+                raw_tunnel_hosts=("pinned.example.com",),
+            )
+        )
+        server, proxy_url = start_proxy(ctx)
+        port = int(proxy_url.rsplit(":", 1)[1])
+        try:
+            with patch("socket.create_connection", wraps=socket.create_connection) as mock_conn:
+                raw = socket.create_connection(("127.0.0.1", port), timeout=10)
+                mock_conn.reset_mock()
+                raw.sendall(b"CONNECT pinned.example.com:443 HTTP/1.1\r\nHost: pinned.example.com\r\n\r\n")
+                status, _ = _read_response(raw)
+                raw.close()
+                assert status == 502
+                mock_conn.assert_not_called()
         finally:
             server.shutdown()
             ctx.clear_session_pool()
