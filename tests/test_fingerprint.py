@@ -6,6 +6,7 @@ from impersonate_proxy.fingerprint import BrowserFingerprint, fingerprint_for
 
 _CHROME_TARGETS = [
     "chrome",
+    "chrome154",
     "chrome152",
     "chrome152_macos",
     "chrome151",
@@ -13,7 +14,7 @@ _CHROME_TARGETS = [
     "chrome150",
     "chrome146",
 ]
-_FIREFOX_TARGETS = ["firefox", "firefox155", "firefox154", "firefox153", "firefox147"]
+_FIREFOX_TARGETS = ["firefox", "firefox160", "firefox155", "firefox154", "firefox153", "firefox147"]
 
 
 def _parse_brand_list(header_val: str) -> list[tuple[str, str]]:
@@ -34,11 +35,17 @@ def _major_of(sec_ch_ua: str) -> str:
 
 
 class TestFingerprintFor:
-    def test_chrome_alias_resolves_to_chrome152(self):
+    def test_chrome_alias_resolves_to_chrome154(self):
         fp = fingerprint_for("chrome")
         assert fp is not None
         assert isinstance(fp, BrowserFingerprint)
-        assert fp == fingerprint_for("chrome152")
+        assert fp == fingerprint_for("chrome154")
+
+    def test_explicit_chrome154(self):
+        fp = fingerprint_for("chrome154")
+        assert fp is not None
+        assert "Chrome/154." in fp.user_agent
+        assert "Safari/537.36" in fp.user_agent
 
     def test_explicit_chrome152(self):
         fp = fingerprint_for("chrome152")
@@ -90,9 +97,9 @@ class TestFingerprintFor:
 class TestFirefoxFingerprint:
     """Firefox curation is UA-only: no client hints, no order override."""
 
-    def test_alias_resolves_to_firefox155(self):
+    def test_alias_resolves_to_firefox160(self):
         assert fingerprint_for("firefox") is not None
-        assert fingerprint_for("firefox") == fingerprint_for("firefox155")
+        assert fingerprint_for("firefox") == fingerprint_for("firefox160")
 
     @pytest.mark.parametrize("target", _FIREFOX_TARGETS)
     def test_ua_coherent(self, target: str):
@@ -185,7 +192,7 @@ class TestFingerprintCoherence:
             assert fp.sec_ch_ua_platform_version == '"10.0.0"'
 
     def test_headers_include_full_family(self):
-        fp = fingerprint_for("chrome152")
+        fp = fingerprint_for("chrome154")
         assert fp is not None
         headers = fp.to_headers()
         for h in [
@@ -200,13 +207,13 @@ class TestFingerprintCoherence:
             assert h in headers, f"missing {h}"
 
     def test_empty_model_dropped(self):
-        fp = fingerprint_for("chrome152")
+        fp = fingerprint_for("chrome154")
         assert fp is not None
         headers = fp.to_headers()
         assert "Sec-CH-UA-Model" not in headers  # desktop Chrome sends empty model
 
     def test_header_order_canonical(self):
-        fp = fingerprint_for("chrome152")
+        fp = fingerprint_for("chrome154")
         assert fp is not None
         order = [h.strip() for h in fp.header_order.split(",")]
         # Canonical Chrome: full CH family grouped, UA before accept, fetch-* cluster.
@@ -253,11 +260,12 @@ class TestFingerprintThroughProxy:
                 ctx.clear_session_pool()
 
         # Strings the reflection service echoes back verbatim.
-        assert "Chrome/152.0.7977.83" in text, f"scrubbed or unexpected UA; got:\n{text}"
+        assert "Chrome/154.0.8037.98" in text, f"scrubbed or unexpected UA; got:\n{text}"
         assert "Sec-Ch-Ua-Full-Version-List" in text, "missing full CH family"
         assert "Sec-Ch-Ua-Platform-Version" in text, "missing platform version"
         assert 'Sec-Ch-Ua-Platform: "Windows"' in text
         # No scrubbed build anywhere.
+        assert "Chrome/154.0.0.0" not in text
         assert "Chrome/152.0.0.0" not in text
         assert "Chrome/150.0.0.0" not in text
         assert "Chrome/146.0.0.0" not in text

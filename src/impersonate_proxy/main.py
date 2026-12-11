@@ -18,9 +18,10 @@ Usage:
     ffmpeg -http_proxy http://127.0.0.1:8899 -i https://stream.example.com/live.m3u8 output.mp4
 
 Environment variables:
-    IMPERSONATE_PROXY_PORT          Port to listen on (default: 8899)
-    IMPERSONATE_PROXY_HOST          Host to bind to (default: 127.0.0.1)
-    IMPERSONATE_PROXY_IMPERSONATE   Browser to impersonate (default: chrome)
+    All CLI options support IMPERSONATE_PROXY_* environment variables
+    (e.g. IMPERSONATE_PROXY_PORT, IMPERSONATE_PROXY_HOST,
+    IMPERSONATE_PROXY_IMPERSONATE). Run ``impersonate-proxy --help`` for the
+    complete list.
 """
 
 import argparse
@@ -29,6 +30,7 @@ import importlib.metadata
 import json
 import logging
 import os
+import queue
 import signal
 import sys
 import threading
@@ -102,37 +104,46 @@ def reload_access_lists(
     block_host_spec: str | None = None,
     allow_from_spec: str | None = None,
     raw_tunnel_host_spec: str | None = None,
+    pending_logs: list[tuple[int, str]] | None = None,
 ) -> bool:
     """Reload ``block_hosts``, ``allow_from``, and ``raw_tunnel_hosts`` from their specs.
 
     Atomic per-list update: if reading any ``@file`` fails, the previous list
-    remains intact and ``False`` is returned.
+    remains intact and ``False`` is returned. When ``pending_logs`` is supplied
+    (e.g. from a POSIX signal handler), log messages are appended there instead
+    of invoking ``logger`` directly so logging locks cannot deadlock.
     """
+
+    def _emit(level: int, msg: str) -> None:
+        if pending_logs is not None:
+            pending_logs.append((level, msg))
+        else:
+            logger.log(level, msg)
+
     ok = True
     if block_host_spec is not None:
         try:
             ctx.config.block_hosts = parse_entry_spec(block_host_spec, lowercase=True)
         except OSError as e:
-            logger.error(f"SIGHUP reload failed for --block-host: {e}")
+            _emit(logging.ERROR, f"SIGHUP reload failed for --block-host: {e}")
             ok = False
     if allow_from_spec is not None:
         try:
             ctx.config.allow_from = parse_entry_spec(allow_from_spec, lowercase=False)
         except OSError as e:
-            logger.error(f"SIGHUP reload failed for --allow-from: {e}")
+            _emit(logging.ERROR, f"SIGHUP reload failed for --allow-from: {e}")
             ok = False
     if raw_tunnel_host_spec is not None:
         try:
             ctx.config.raw_tunnel_hosts = parse_entry_spec(raw_tunnel_host_spec, lowercase=True)
         except OSError as e:
-            logger.error(f"SIGHUP reload failed for --raw-tunnel-host: {e}")
+            _emit(logging.ERROR, f"SIGHUP reload failed for --raw-tunnel-host: {e}")
             ok = False
     if ok:
-        logger.info(
-            "Reloaded access/routing lists (block_hosts=%d, allow_from=%d, raw_tunnel_hosts=%d)",
-            len(ctx.config.block_hosts),
-            len(ctx.config.allow_from),
-            len(ctx.config.raw_tunnel_hosts),
+        _emit(
+            logging.INFO,
+            f"Reloaded access/routing lists (block_hosts={len(ctx.config.block_hosts)}, "
+            f"allow_from={len(ctx.config.allow_from)}, raw_tunnel_hosts={len(ctx.config.raw_tunnel_hosts)})",
         )
     return ok
 
@@ -192,8 +203,7 @@ def run(
     ctx: ProxyContext | None = None,
 ) -> None:
     """Run the proxy server with the given configuration until interrupted."""
-    target_ctx = ctx or ProxyContext()
-    target_ctx.config = ProxyConfig(
+    config = ProxyConfig(
         host=host,
         port=port,
         impersonate=impersonate,
@@ -218,7 +228,14 @@ def run(
         allow_from=allow_from,
         max_threads=max_threads,
     )
-    target_ctx.session_pool_max = session_pool_max
+    if ctx is None:
+        target_ctx = ProxyContext(config=config)
+    else:
+        target_ctx = ctx
+        target_ctx.clear_session_pool()
+        target_ctx.config = config
+        target_ctx.session_pool_max = session_pool_max
+        target_ctx.session_pool = queue.Queue(maxsize=session_pool_max)
 
     cert_manager.init_ca(target_ctx, ca_dir)
 
@@ -242,6 +259,7 @@ def run(
                 block_host_spec=sources.get("block_host"),
                 allow_from_spec=sources.get("allow_from"),
                 raw_tunnel_host_spec=sources.get("raw_tunnel_host"),
+                pending_logs=server.pending_logs,
             )
 
         prev_sighup = signal.signal(signal.SIGHUP, _sighup_handler)

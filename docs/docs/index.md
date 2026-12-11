@@ -58,7 +58,7 @@ impersonate-proxy
 
 ## Features
 
-- **TLS Impersonation**: Disguises client TLS fingerprints as standard browsers (Chrome or Firefox via `curl_cffi >= 0.17.0`).
+- **TLS Impersonation**: Disguises client TLS fingerprints as standard browsers (Chrome or Firefox via `curl_cffi >= 0.17.1`).
 - **Header Adapter & Delegation**: Strips conflicting non-browser client headers (e.g. `User-Agent: python-httpx` and the full `Sec-CH-UA-*` family) so native `curl-impersonate` profile defaults shine through, while preserving payload, auth, and multi-cookie semantics.
 - **Realistic Fingerprinting**: Injects a platform-coherent full-build User-Agent with the complete `Sec-CH-UA` family, authentic Chromium GREASE brand lists, and canonical HTTP/2 header order for Chrome targets — and a UA-only full-build User-Agent for Firefox targets — on top of curl_cffi's TLS impersonation (on by default, `--no-fingerprint-real` to disable).
 - **Access Control & SSRF Guardrails**: Optional Basic proxy authentication (`--proxy-auth`), client allowlist (`--allow-from`), target deny list (`--block-host`), MITM-bypass raw-tunnel list (`--raw-tunnel-host`), and private-network egress blocking (`--block-private-ips`), with `@/path/to/file` lists and `SIGHUP` live reload.

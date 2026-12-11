@@ -197,10 +197,10 @@ def _assert_profile_user_agent(ua: str, impersonate: str) -> None:
     assert ua, "Expected non-empty reflected User-Agent"
     assert "Windows NT 10.0" in ua, f"Expected Windows platform in UA, got {ua!r}"
     if impersonate.startswith("firefox"):
-        assert "rv:155.0" in ua and "Firefox/155.0" in ua, f"Expected full-build Firefox/155 UA, got {ua!r}"
+        assert "rv:160.0" in ua and "Firefox/160.0" in ua, f"Expected full-build Firefox/160 UA, got {ua!r}"
     else:
-        assert "Chrome/152." in ua, f"Expected Chrome/152 UA, got {ua!r}"
-        assert "Chrome/152.0.0.0" not in ua, f"Scrubbed build in UA: {ua!r}"
+        assert "Chrome/154." in ua, f"Expected Chrome/154 UA, got {ua!r}"
+        assert "Chrome/154.0.0.0" not in ua, f"Scrubbed build in UA: {ua!r}"
 
 
 def _assert_status(
@@ -456,29 +456,30 @@ class TestFingerprintBypass:
         ua = data.get("user_agent", "") or sent_headers.get("user-agent", "")
         assert ua, "Expected non-empty user_agent in tls.peet.ws response"
         if impersonate.startswith("firefox"):
-            assert "Firefox/155" in ua, f"Expected Firefox/155 UA, got {ua!r}"
+            assert "Firefox/160" in ua, f"Expected Firefox/160 UA, got {ua!r}"
             # Firefox does not send Sec-Ch-Ua-* headers.
             assert "sec-ch-ua" not in sent_headers, "Firefox should not send Sec-Ch-Ua"
             assert "sec-ch-ua-mobile" not in sent_headers
             assert "sec-ch-ua-platform" not in sent_headers
-            # curl_cffi 0.17.0's firefox155 profile carries priority 'u=4'
-            # (captured from a fetch request, without upgrade-insecure-requests).
-            assert sent_headers.get("priority") == "u=4", (
-                f"Expected firefox155 priority 'u=4', got {sent_headers.get('priority')!r}"
+            assert sent_headers.get("priority") == "u=0, i", (
+                f"Expected firefox160 priority 'u=0, i', got {sent_headers.get('priority')!r}"
+            )
+            assert sent_headers.get("upgrade-insecure-requests") == "1", (
+                f"Expected upgrade-insecure-requests '1', got {sent_headers.get('upgrade-insecure-requests')!r}"
             )
         else:
             # fingerprint-real injects a real (non-scrubbed) build + Windows platform.
-            assert "Chrome/152." in ua, f"Expected real Chrome/152 build UA, got {ua!r}"
-            assert "Chrome/152.0.0.0" not in ua, f"scrubbed build in UA: {ua!r}"
+            assert "Chrome/154." in ua, f"Expected real Chrome/154 build UA, got {ua!r}"
+            assert "Chrome/154.0.0.0" not in ua, f"scrubbed build in UA: {ua!r}"
             assert "Windows" in ua, f"Expected Windows UA (fingerprint platform), got {ua!r}"
             # curl_cffi injects the full sec-ch-ua-* set for Chrome. tls.peet.ws
             # returns these header values with double-quotes escaped as \", so
             # normalise before asserting.
             assert "sec-ch-ua" in sent_headers, "sec-ch-ua should be injected"
             sec_ch_ua = sent_headers["sec-ch-ua"].replace('\\"', '"')
-            assert '"Chromium";v="152"' in sec_ch_ua, f"Expected Chromium v=152 in sec-ch-ua, got {sec_ch_ua!r}"
-            assert '"Google Chrome";v="152"' in sec_ch_ua, (
-                f"Expected Google Chrome v=152 in sec-ch-ua, got {sec_ch_ua!r}"
+            assert '"Chromium";v="154"' in sec_ch_ua, f"Expected Chromium v=154 in sec-ch-ua, got {sec_ch_ua!r}"
+            assert '"Google Chrome";v="154"' in sec_ch_ua, (
+                f"Expected Google Chrome v=154 in sec-ch-ua, got {sec_ch_ua!r}"
             )
             assert sent_headers.get("sec-ch-ua-mobile") == "?0"
             sec_ch_ua_platform = sent_headers.get("sec-ch-ua-platform", "")
@@ -576,3 +577,109 @@ class TestFingerprintBypass:
         assert trace.get("http") == "http/2", f"Expected HTTP/2 upstream, got {trace.get('http')!r}"
         assert trace.get("tls") == "TLSv1.3", f"Expected TLSv1.3, got {trace.get('tls')!r}"
         logger.info(f"[cloudflare trace] h2/TLS1.3/UA verified ({impersonate}/{header_mode})")
+
+    def test_scrapfly_ja3_fingerprint(self, proxy_server: tuple[str, str, str, str, bool]) -> None:
+        """tools.scrapfly.io/api/fp/ja3?extended=1: independent JA3/JA4 TLS observer."""
+        proxy_url, ca_cert_path, impersonate, header_mode, strip_leak = proxy_server
+        resp = _get_with_retry(
+            "https://tools.scrapfly.io/api/fp/ja3?extended=1",
+            proxy_url,
+            ca_cert_path,
+            impersonate,
+            inject_leak_headers=strip_leak,
+        )
+        assert resp.status_code == 200, f"Expected 200, got {resp.status_code}"
+
+        data = resp.json()
+        assert data.get("ja3_digest"), "Expected non-empty ja3_digest"
+        assert data.get("ja3n_digest"), "Expected non-empty ja3n_digest"
+        assert data.get("scrapfly_fp_digest"), "Expected non-empty scrapfly_fp_digest"
+        ja4 = data.get("ja4", "") or ""
+        assert re.fullmatch(r"t13d\d{4}h2_[0-9a-f]{12}_[0-9a-f]{12}", ja4), f"Unexpected JA4 format: {ja4!r}"
+        logger.info(f"[scrapfly ja3] JA4/JA3N verified ({impersonate}/{header_mode}): {ja4}")
+
+    def test_scrapfly_akamai_http2_fingerprint(self, proxy_server: tuple[str, str, str, str, bool]) -> None:
+        """tools.scrapfly.io/api/fp/akamai: independent HTTP/2 Akamai + header fingerprint observer."""
+        proxy_url, ca_cert_path, impersonate, header_mode, strip_leak = proxy_server
+        resp = _get_with_retry(
+            "https://tools.scrapfly.io/api/fp/akamai",
+            proxy_url,
+            ca_cert_path,
+            impersonate,
+            inject_leak_headers=strip_leak,
+        )
+        assert resp.status_code == 200, f"Expected 200, got {resp.status_code}"
+
+        data = resp.json()
+        assert data.get("http2_digest"), "Expected non-empty http2_digest"
+        h2_fp = data.get("http2_fingerprint", "") or ""
+        assert re.fullmatch(r"\d+:\d+(?:;\d+:\d+)*\|[0-9a-f]+\|\d+\|[a-z](?:,[a-z])*", h2_fp), (
+            f"Unexpected Akamai HTTP/2 fingerprint format: {h2_fp!r}"
+        )
+        headers = {k.lower(): v for k, v in (data.get("headers") or {}).items()}
+        ua = headers.get("user-agent", "")
+        if isinstance(ua, list):
+            ua = ua[0] if ua else ""
+        _assert_profile_user_agent(str(ua), impersonate)
+        logger.info(f"[scrapfly akamai] HTTP/2 fingerprint verified ({impersonate}/{header_mode}): {h2_fp}")
+
+    def test_impersonate_pro_fingerprint(self, proxy_server: tuple[str, str, str, str, bool]) -> None:
+        """fp.impersonate.pro/api/auto: curl_cffi-ecosystem TLS + HTTP/2 fingerprint observer."""
+        proxy_url, ca_cert_path, impersonate, header_mode, strip_leak = proxy_server
+        resp = _get_with_retry(
+            "https://fp.impersonate.pro/api/auto",
+            proxy_url,
+            ca_cert_path,
+            impersonate,
+            inject_leak_headers=strip_leak,
+        )
+        assert resp.status_code == 200, f"Expected 200, got {resp.status_code}"
+
+        data = resp.json()
+        assert data.get("protocol") == "http2", f"Expected http2 protocol, got {data.get('protocol')!r}"
+        h2 = data.get("http2") or {}
+        assert h2.get("akamai_hash"), "Expected non-empty http2.akamai_hash"
+        akamai_text = h2.get("akamai_text", "") or ""
+        assert re.fullmatch(r"\d+:\d+(?:;\d+:\d+)*\|[0-9a-f]+\|\d+\|[a-z](?:,[a-z])*", akamai_text), (
+            f"Unexpected http2.akamai_text format: {akamai_text!r}"
+        )
+        tls = data.get("tls") or {}
+        ja4 = tls.get("ja4", "") or ""
+        if ja4:
+            assert re.fullmatch(r"t13d\d{4}h2_[0-9a-f]{12}_[0-9a-f]{12}", ja4), f"Unexpected JA4 format: {ja4!r}"
+        logger.info(f"[fp.impersonate.pro] HTTP/2+TLS verified ({impersonate}/{header_mode}): {akamai_text}")
+
+    def test_httpbin_headers_adaptation(self, proxy_server: tuple[str, str, str, str, bool]) -> None:
+        """httpbin.org/headers: verify cffi-defaults + leak stripping + Cookie preservation."""
+        proxy_url, ca_cert_path, impersonate, header_mode, strip_leak = proxy_server
+        client_headers = {
+            "User-Agent": "python-httpx/0.27.0",
+            "Accept-Encoding": "gzip, deflate",
+            "Cache-Control": "no-cache",
+            "DNT": "1",
+            "Cookie": "session=abc123; theme=dark",
+            "X-Forwarded-For": "10.0.0.1",
+            "Via": "1.1 test-proxy",
+            "X-Request-ID": "req-12345",
+        }
+        resp = _get_with_retry(
+            "https://httpbin.org/headers",
+            proxy_url,
+            ca_cert_path,
+            impersonate,
+            headers=client_headers,
+        )
+        assert resp.status_code == 200, f"Expected 200, got {resp.status_code}"
+
+        reflected = {k.lower(): v for k, v in (resp.json().get("headers") or {}).items()}
+        _assert_profile_user_agent(reflected.get("user-agent", ""), impersonate)
+        assert "br" in reflected.get("accept-encoding", "")
+        assert "zstd" in reflected.get("accept-encoding", "")
+        assert "cache-control" not in reflected
+        assert "dnt" not in reflected
+        assert reflected.get("cookie") == "session=abc123; theme=dark"
+        if strip_leak:
+            assert "x-forwarded-for" not in reflected
+            assert "via" not in reflected
+            assert "x-request-id" not in reflected
+        logger.info(f"[httpbin/headers] header adaptation verified ({impersonate}/{header_mode}+strip={strip_leak})")

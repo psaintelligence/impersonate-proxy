@@ -65,6 +65,9 @@ def _load_ca_files(ctx: ProxyContext, key_path: str, cert_path: str) -> bool:
     if cert.public_key() != key.public_key():
         logger.warning("CA key/cert pair mismatch on disk; regenerating")
         return False
+    if cert.not_valid_after_utc <= datetime.datetime.now(datetime.UTC):
+        logger.warning("CA certificate on disk has expired; regenerating")
+        return False
     ctx.ca_key = key
     ctx.ca_cert = cert
     return True
@@ -196,14 +199,15 @@ def _generate_and_publish_ca(ctx: ProxyContext, key_path: str, cert_path: str) -
         ]
     )
     subject_key_id = x509.SubjectKeyIdentifier.from_public_key(ctx.ca_key.public_key())
+    now_utc = datetime.datetime.now(datetime.UTC)
     ctx.ca_cert = (
         x509.CertificateBuilder()
         .subject_name(subject)
         .issuer_name(issuer)
         .public_key(ctx.ca_key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(datetime.datetime.now(datetime.UTC))
-        .not_valid_after(datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=365))
+        .not_valid_before(now_utc - datetime.timedelta(days=1))
+        .not_valid_after(now_utc + datetime.timedelta(days=365))
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
         .add_extension(subject_key_id, critical=False)
         .add_extension(
@@ -259,14 +263,15 @@ def get_cert_for_host(ctx: ProxyContext, hostname: str) -> ssl.SSLContext:
     logger.debug(f"Generating dynamic host certificate for: {ctx.show_identifying(hostname)}")
     cn = hostname[:64] if len(hostname) > 64 else hostname
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+    now_utc = datetime.datetime.now(datetime.UTC)
     cert = (
         x509.CertificateBuilder()
         .subject_name(subject)
         .issuer_name(ctx.ca_cert.subject)  # type: ignore
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(datetime.datetime.now(datetime.UTC))
-        .not_valid_after(datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=_LEAF_CERT_LIFETIME_DAYS))
+        .not_valid_before(now_utc - datetime.timedelta(days=1))
+        .not_valid_after(now_utc + datetime.timedelta(days=_LEAF_CERT_LIFETIME_DAYS))
         .add_extension(
             x509.SubjectAlternativeName([san]),
             critical=False,

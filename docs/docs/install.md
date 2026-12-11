@@ -188,9 +188,9 @@ The two header-mode flags are mutually exclusive. The default mode is
 `--cffi-defaults`. Equivalent environment variables are
 `IMPERSONATE_PROXY_HEADER_MODE` (one of `passthrough`, `cffi-defaults`),
 `IMPERSONATE_PROXY_STRIP_CLIENT_LEAK_HEADERS`, `IMPERSONATE_PROXY_UPSTREAM_PROXY`,
-`IMPERSONATE_PROXY_DNS`, `IMPERSONATE_PROXY_SESSION_POOL_MAX`,
-`IMPERSONATE_PROXY_CONNECT_TIMEOUT`, `IMPERSONATE_PROXY_READ_TIMEOUT`,
-`IMPERSONATE_PROXY_MAX_BODY_SIZE`, `IMPERSONATE_PROXY_TUNNEL_IDLE_TIMEOUT`,
+`IMPERSONATE_PROXY_DNS`, `IMPERSONATE_PROXY_FINGERPRINT_REAL`,
+`IMPERSONATE_PROXY_SESSION_POOL_MAX`, `IMPERSONATE_PROXY_CONNECT_TIMEOUT`,
+`IMPERSONATE_PROXY_READ_TIMEOUT`, `IMPERSONATE_PROXY_MAX_BODY_SIZE`, `IMPERSONATE_PROXY_TUNNEL_IDLE_TIMEOUT`,
 `IMPERSONATE_PROXY_BLOCK_HOST`, `IMPERSONATE_PROXY_RAW_TUNNEL_HOST`,
 `IMPERSONATE_PROXY_BLOCK_PRIVATE_IPS`, `IMPERSONATE_PROXY_PROXY_AUTH`,
 `IMPERSONATE_PROXY_ALLOW_FROM`, `IMPERSONATE_PROXY_STATS_PORT`,
@@ -270,6 +270,7 @@ The repository ships a `Makefile` wrapping the common development tasks
 make help            # List all available targets
 make setup           # Create the isolated virtualenv and sync dependencies
 make sync            # Sync python dependencies (dev environment)
+make run             # Run the impersonate-proxy server
 make test            # Run offline unit and integration tests
 make test-verbose    # Run offline tests with verbose output
 make test-live       # Run basic live tests (hit real URLs)

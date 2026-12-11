@@ -12,7 +12,11 @@ Run `ruff` to ensure compliance with the repository's code style rules:
 UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy \
 UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy \
 UV_LINK_MODE=copy \
-uv run --extra dev ruff check .
+uv run --extra dev ruff check src tests docker
+UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy \
+UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy \
+UV_LINK_MODE=copy \
+uv run --extra dev ruff format --check src tests docker
 ```
 
 To automatically fix auto-correctable issues, run:
@@ -21,7 +25,11 @@ To automatically fix auto-correctable issues, run:
 UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy \
 UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy \
 UV_LINK_MODE=copy \
-uv run --extra dev ruff check --fix .
+uv run --extra dev ruff check --fix src tests docker
+UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy \
+UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy \
+UV_LINK_MODE=copy \
+uv run --extra dev ruff format src tests docker
 ```
 
 ---
@@ -63,8 +71,8 @@ Test the proxy manually using `curl`:
    UV_LINK_MODE=copy \
    uv run --extra dev impersonate-proxy --port 8899
    ```
-2. In another terminal, make a request using the proxy:
+2. In another terminal, trust the generated CA and make a request using the proxy:
    ```bash
-   curl -x http://127.0.0.1:8899 https://httpbin.org/get
+   SSL_CERT_FILE=~/.config/impersonate-proxy/ca.crt curl -x http://127.0.0.1:8899 https://httpbin.org/get
    ```
 3. Confirm that the request succeeds and the response contains the expected information.

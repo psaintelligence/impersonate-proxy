@@ -24,7 +24,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "curl_cffi>=0.17.0",
+    "curl_cffi>=0.17.1",
     "cryptography>=42.0.0",
 ]
 

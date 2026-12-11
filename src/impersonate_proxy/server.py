@@ -32,6 +32,9 @@ CHUNK_SIZE: int = 65536
 # Safety cap on requests served per CONNECT tunnel (not a browser-relevant limit;
 # browsers reuse tunnels for tens of requests at most).
 MAX_TUNNEL_REQUESTS: int = 1000
+_MAX_HEADER_LINE_LENGTH: int = 8192
+_MAX_HEADERS: int = 128
+_MAX_TRAILERS: int = 64
 # Hop-by-hop headers are consumed by the connection itself and must never be
 # forwarded upstream (shared by the MITM and plain-HTTP paths).
 _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
@@ -47,6 +50,10 @@ _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
         "proxy-authorization",
         "proxy-authenticate",
     }
+)
+# Response headers owned by the proxy's own HTTP framing (shared by MITM and plain-HTTP).
+_SKIP_RESPONSE_HEADERS: frozenset[str] = frozenset(
+    {"transfer-encoding", "content-encoding", "content-length", "connection", "keep-alive"}
 )
 logger: logging.Logger = logging.getLogger("impersonate-proxy")
 
@@ -101,7 +108,9 @@ def is_target_private(ctx: ProxyContext, host: str) -> bool:
     try:
         infos = socket.getaddrinfo(clean, None, type=socket.SOCK_STREAM)
     except OSError:
-        return False
+        # Fail closed when --block-private-ips is enabled and DNS resolution fails
+        # (prevents split-horizon / custom --dns bypasses when the OS resolver fails).
+        return True
     for info in infos:
         sockaddr = info[4]
         try:
@@ -127,6 +136,8 @@ def is_client_allowed(ctx: ProxyContext, client_ip: str) -> bool:
         addr = ipaddress.ip_address(client_ip)
     except ValueError:
         return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
     for entry in allow_from:
         entry = entry.strip()
         if not entry:
@@ -208,13 +219,17 @@ def _read_request_body(rfile: IO[bytes] | io.BufferedIOBase, headers: Mapping[st
     cl = _get_header_ci(headers, "content-length")
     if te and cl:
         raise ValueError("conflicting Transfer-Encoding and Content-Length headers")
-    if te and "chunked" in te.lower():
+    if te:
+        if "chunked" not in te.lower():
+            raise ValueError(f"unsupported Transfer-Encoding: {te[:64]}")
         chunks: list[bytes] = []
         total = 0
         while True:
-            size_line = rfile.readline(8193)
+            size_line = rfile.readline(_MAX_HEADER_LINE_LENGTH + 1)
             if not size_line:
                 raise ConnectionError("client closed during chunked body")
+            if len(size_line) > _MAX_HEADER_LINE_LENGTH and not size_line.endswith(b"\n"):
+                raise ValueError("chunk size line too long")
             try:
                 size = int(size_line.split(b";", 1)[0].strip() or b"", 16)
             except ValueError as e:
@@ -222,10 +237,16 @@ def _read_request_body(rfile: IO[bytes] | io.BufferedIOBase, headers: Mapping[st
             if size < 0:
                 raise ValueError("negative chunk size")
             if size == 0:
+                trailer_count = 0
                 while True:  # consume optional trailers up to the blank line
-                    trailer = rfile.readline(8193)
+                    trailer = rfile.readline(_MAX_HEADER_LINE_LENGTH + 1)
                     if trailer in (b"\r\n", b"\n", b""):
                         break
+                    if len(trailer) > _MAX_HEADER_LINE_LENGTH and not trailer.endswith(b"\n"):
+                        raise ValueError("chunked trailer line too long")
+                    trailer_count += 1
+                    if trailer_count > _MAX_TRAILERS:
+                        raise ValueError("too many chunked trailers")
                 return b"".join(chunks)
             total += size
             if total > max_size:
@@ -234,16 +255,14 @@ def _read_request_body(rfile: IO[bytes] | io.BufferedIOBase, headers: Mapping[st
             if len(data) < size:
                 raise ConnectionError("client closed during chunked body")
             chunks.append(data)
-            rfile.readline(8193)  # CRLF after each chunk's data
+            rfile.readline(_MAX_HEADER_LINE_LENGTH + 1)  # CRLF after each chunk's data
 
     if not cl:
         return None
-    try:
-        length = int(cl)
-    except ValueError as e:
-        raise ValueError(f"invalid Content-Length: {cl[:64]}") from e
-    if length < 0:
-        raise ValueError(f"negative Content-Length: {length}")
+    cl_stripped = cl.strip()
+    if not (cl_stripped.isascii() and cl_stripped.isdigit()):
+        raise ValueError(f"invalid Content-Length: {cl[:64]}")
+    length = int(cl_stripped)
     if length > max_size:
         raise _BodyTooLargeError
     body = rfile.read(length)
@@ -412,7 +431,12 @@ def raw_tunnel(
 class ProxyRequestHandler(BaseHTTPRequestHandler):
     """HTTP/HTTPS proxy request handler using a ProxyContext."""
 
+    protocol_version = "HTTP/1.1"
     ctx: ProxyContext
+
+    def setup(self) -> None:
+        super().setup()
+        self.connection.settimeout(self.ctx.config.tunnel_idle_timeout)
 
     def log_message(self, format: str, *args: object) -> None:
         pass
@@ -430,12 +454,29 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
         self.ctx.stats.record_status(code)
 
     def do_CONNECT(self) -> None:
-        host, _, port_str = self.path.rpartition(":")
-        host = host.strip("[]")
+        raw_target = self.path
+        if raw_target.startswith("["):
+            host_part, sep, rest = raw_target[1:].partition("]")
+            if not sep or not host_part or (rest and not rest.startswith(":")):
+                logger.warning(f"CONNECT bad host:port: {self.ctx.show_identifying(raw_target[:120])}")
+                self._reject_client(400, "Bad host:port")
+                return
+            host = host_part
+            port_str = rest[1:] if rest.startswith(":") else ""
+        else:
+            host, sep, port_str = raw_target.rpartition(":")
+            if not sep or not host or ":" in host:
+                logger.warning(f"CONNECT bad host:port: {self.ctx.show_identifying(raw_target[:120])}")
+                self._reject_client(400, "Bad host:port")
+                return
         try:
             port = int(port_str) if port_str else 443
         except ValueError:
-            logger.warning(f"CONNECT bad host:port: {self.ctx.show_identifying(self.path[:120])}")
+            logger.warning(f"CONNECT bad host:port: {self.ctx.show_identifying(raw_target[:120])}")
+            self._reject_client(400, "Bad host:port")
+            return
+        if not (1 <= port <= 65535):
+            logger.warning(f"CONNECT out-of-range port: {self.ctx.show_identifying(raw_target[:120])}")
             self._reject_client(400, "Bad host:port")
             return
 
@@ -460,7 +501,7 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
 
         netblock = get_client_netblock(client_ip)
         if not self.ctx.config.quiet:
-            logger.info(f"CONNECT request from {netblock} to {host}")
+            logger.info(f"CONNECT request from {netblock} to {self.ctx.show_identifying(host)}")
 
         if is_host_raw_tunnel(self.ctx, host):
             if not self.ctx.config.quiet:
@@ -517,7 +558,8 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
                     break
                 method, path, version, headers, body = parsed
 
-                url = f"https://{host}{path}" if port == 443 else f"https://{host}:{port}{path}"
+                authority = f"[{host}]" if ":" in host else host
+                url = f"https://{authority}{path}" if port == 443 else f"https://{authority}:{port}{path}"
                 fwd_headers = {k: v for k, v in headers.items() if k.lower() not in _HOP_BY_HOP_HEADERS}
                 keep_alive = _wants_keep_alive(headers, version) and requests_left > 1
 
@@ -559,25 +601,34 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
         malformed chunked encoding); the caller must answer inside the tunnel
         before closing it.
         """
-        req_line = rfile.readline(8193)
+        req_line = rfile.readline(_MAX_HEADER_LINE_LENGTH + 1)
         if not req_line or req_line.strip() == b"":
             return None
+        if len(req_line) > _MAX_HEADER_LINE_LENGTH and not req_line.endswith(b"\n"):
+            raise ValueError("request line too long")
 
         parts = req_line.decode("latin-1").strip().split(" ", 2)
         if len(parts) < 2:
-            return None
+            raise ValueError("malformed request line")
         method = parts[0]
         path = parts[1]
         version = parts[2] if len(parts) > 2 else "HTTP/1.0"
+        if not (path.startswith("/") or (path == "*" and method.upper() == "OPTIONS")):
+            raise ValueError(f"invalid request target: {path[:64]}")
 
         raw_pairs: list[tuple[str, str]] = []
         while True:
-            hline = rfile.readline(8193)
+            hline = rfile.readline(_MAX_HEADER_LINE_LENGTH + 1)
             if hline in (b"\r\n", b"\n", b""):
                 break
-            if b":" in hline:
-                k, v = hline.decode("latin-1").split(":", 1)
-                raw_pairs.append((k, v))
+            if len(hline) > _MAX_HEADER_LINE_LENGTH and not hline.endswith(b"\n"):
+                raise ValueError("header line too long")
+            if b":" not in hline:
+                raise ValueError("malformed header line")
+            if len(raw_pairs) >= _MAX_HEADERS:
+                raise ValueError("too many headers")
+            k, v = hline.decode("latin-1").split(":", 1)
+            raw_pairs.append((k, v))
 
         headers = _collect_headers(raw_pairs)
         body = _read_request_body(rfile, headers, self.ctx.config.max_body_size)
@@ -593,13 +644,12 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
         self, wfile: IO[bytes], method: str, resp: "cffi_requests.Response", keep_alive: bool
     ) -> None:
         """Write an upstream response to the MITM client (bodyless or chunked HTTP/1.1)."""
-        skip_resp = {"transfer-encoding", "content-encoding", "content-length", "connection", "keep-alive"}
         status_code = resp.status_code
         reason = http.client.responses.get(status_code, "Unknown")
         wfile.write(f"HTTP/1.1 {status_code} {reason}\r\n".encode())
         raw_resp_headers = _iter_response_headers(resp)
         for k, v in raw_resp_headers:
-            if k.lower() in skip_resp:
+            if k.lower() in _SKIP_RESPONSE_HEADERS:
                 continue
             wfile.write(f"{k}: {v or ''}\r\n".encode())
         if _is_bodyless_response(method, status_code):
@@ -711,7 +761,7 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
             self._reject_client(403, "Forbidden private target")
             return
         if not self.ctx.config.quiet:
-            logger.info(f"{self.command} request from {netblock} to {host}")
+            logger.info(f"{self.command} request from {netblock} to {self.ctx.show_identifying(host)}")
 
         raw_headers = _collect_headers(self.headers.items())
         try:
@@ -744,13 +794,13 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
             self.ctx.stats.record_upstream_failure()
             self.ctx.stats.record_status(502)
             self.send_error(502, "Upstream request failed")
+            self.close_connection = True
             return
         self.ctx.stats.record_status(resp.status_code)
 
         try:
-            skip_resp = {"transfer-encoding", "content-encoding", "content-length"}
             raw_resp_headers = _iter_response_headers(resp)
-            resp_headers = [(k, v or "") for k, v in raw_resp_headers if k.lower() not in skip_resp]
+            resp_headers = [(k, v or "") for k, v in raw_resp_headers if k.lower() not in _SKIP_RESPONSE_HEADERS]
             if _is_bodyless_response(self.command, resp.status_code):
                 self.send_response(resp.status_code)
                 for key, val in resp_headers:
@@ -811,10 +861,22 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     ):
         self.ctx = ctx
         self.bind_host: str = server_address[0]
+        self.pending_logs: list[tuple[int, str]] = []
         self._thread_slots: threading.BoundedSemaphore | None = (
             threading.BoundedSemaphore(ctx.config.max_threads) if ctx.config.max_threads > 0 else None
         )
+        try:
+            if ipaddress.ip_address(server_address[0].strip("[]")).version == 6:
+                self.address_family = socket.AF_INET6
+        except ValueError:
+            pass
         super().__init__(server_address, RequestHandlerClass)
+
+    def service_actions(self) -> None:
+        """Emit any log messages deferred by POSIX signal handlers."""
+        while self.pending_logs:
+            level, msg = self.pending_logs.pop(0)
+            logger.log(level, msg)
 
     def process_request(self, request: Any, client_address: Any) -> None:
         """Acquire a thread slot before spawning the handler thread."""

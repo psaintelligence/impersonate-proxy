@@ -13,7 +13,7 @@ COPY pyproject.toml uv.lock README.md ./
 COPY src/ ./src
 
 # Install dependencies and the project
-RUN uv sync --no-dev --no-editable
+RUN uv sync --locked --no-dev --no-editable
 
 
 # --- Stage 2: Final minimal runtime ---

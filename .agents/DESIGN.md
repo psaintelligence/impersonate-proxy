@@ -37,7 +37,7 @@ The proxy operates in two primary modes depending on whether it receives plain H
    - `--strip-client-leak-headers` (orthogonal flag) drops middlebox-chain/tracing headers (`X-Forwarded-*`, `Forwarded`, `Via`, `X-Request-ID`, `X-Correlation-ID`); CDN-ingress headers (`X-Real-IP`, `True-Client-IP`, etc.) are forwarded with a warning, not dropped.
 
 4. **Realistic Client-Hint Fingerprint Override (`fingerprint_real`, default on)**:
-   - curl_cffi's profiles emit two residual tells: a scrubbed UA build (`Chrome/152.0.0.0`) and an incomplete `Sec-CH-UA` family.
+   - curl_cffi's profiles emit two residual tells: a scrubbed UA build (`Chrome/154.0.0.0`) and an incomplete `Sec-CH-UA` family.
    - `fingerprint.py` curates platform-coherent header sets (full-build UA + complete `Sec-CH-UA-*` family) keyed by curl_cffi target, injected on top in `cffi-defaults` mode.
    - Canonical HTTP/2 header order is enforced via `extra_fp={"header_order": ...}` on every request (HTTP/2 only).
    - Curated builds must track real-world Chrome stable releases (see `.agents/workflows/fingerprint-verification.md`); disable with `--no-fingerprint-real` / `IMPERSONATE_PROXY_FINGERPRINT_REAL=false`.
@@ -56,9 +56,9 @@ The proxy operates in two primary modes depending on whether it receives plain H
    - Optional `--stats-port` exposes Prometheus metrics at `/metrics` (`stats.py`): requests per mode, upstream failures, 4xx/5xx classes, session-pool high-water, active handler threads, upstream request duration histogram, and cert-cache size. Optional `--log-format json` emits structured JSON log lines. Counters live on `ctx.stats` (always on), endpoint gated.
    - CA generation is concurrency-safe: an exclusive `.generate-claim` file elects one generator (reclaiming stale claims >30s after crashes) that publishes `ca.key`/`ca.crt` via atomic `os.replace`; losers wait for a consistent pair (`cert_manager._load_ca_files` verifies key↔cert match on load).
    - Leaf certs load from a single combined PEM temp file (cert+key) and live in a true LRU cache (`ctx.host_cert_cache`) with 29-day TTL refresh for 30-day leaf certs.
-   - Local loopback-only `GET`/`HEAD /healthz` provides zero-egress container liveness (`docker/healthcheck.py`) without polluting stats/logs or exposing any external fingerprint surface.
+   - Local loopback-only `GET`/`HEAD /healthz` provides zero-egress container liveness without polluting stats/logs or exposing any external fingerprint surface; `docker/healthcheck.py` checks `/healthz` plus an optional end-to-end plain-HTTP probe (default `http://edge-http.microsoft.com/captiveportal/generate_204`; set `IMPERSONATE_PROXY_HEALTHCHECK_URL=""` for zero-egress air-gapped deployments).
    - `--max-threads N` (0 = unlimited) caps concurrent handler threads via a `BoundedSemaphore` in `ThreadingHTTPServer.process_request`; the accept loop blocks at the cap (backlog absorbs excess).
-   - Firefox fingerprints (`fingerprint_for("firefox155")`, alias `firefox`) are UA-only (`browser="firefox"` → `to_headers()` emits just the User-Agent) with empty `header_order` — never impose Chrome's order or CH family on Firefox targets; `session_pool` only sends `extra_fp={"header_order": ...}` when the fingerprint has a non-empty order.
+   - Firefox fingerprints (`fingerprint_for("firefox160")`, alias `firefox`) are UA-only (`browser="firefox"` → `to_headers()` emits just the User-Agent) with empty `header_order` — never impose Chrome's order or CH family on Firefox targets; `session_pool` only sends `extra_fp={"header_order": ...}` when the fingerprint has a non-empty order.
 
 ---
 

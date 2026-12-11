@@ -49,7 +49,7 @@ jobs:
 
       - name: Sync docs dependencies
         working-directory: docs
-        run: uv sync
+        run: uv sync --locked
 
       - name: Build docs (strict)
         working-directory: docs
@@ -82,7 +82,7 @@ jobs:
 
       - name: Sync docs dependencies
         working-directory: docs
-        run: uv sync
+        run: uv sync --locked
 
       - name: Deploy docs to GitHub Pages
         working-directory: docs

@@ -132,6 +132,7 @@ class TestAllowFromUnit:
         assert is_client_allowed(ctx, "2001:db8::1") is True
         assert is_client_allowed(ctx, "2001:db9::1") is False
         assert is_client_allowed(ctx, "192.168.1.9") is True
+        assert is_client_allowed(ctx, "::ffff:192.168.1.9") is True
 
     def test_unverifiable_ip_denied_when_list_active(self):
         ctx = ProxyContext(ProxyConfig(allow_from=("10.0.0.0/8",)))
@@ -204,6 +205,10 @@ class TestBlockPrivateIPs:
         public_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
         with patch("socket.getaddrinfo", return_value=public_addrinfo):
             assert is_target_private(ctx, "example.com") is False
+
+        # DNS resolution failure must fail closed when --block-private-ips is active.
+        with patch("socket.getaddrinfo", side_effect=OSError("DNS failure")):
+            assert is_target_private(ctx, "unresolvable.internal.example") is True
 
     def test_block_private_ips_rejects_connect_and_plain_http_with_403(self):
         ctx = ProxyContext(ProxyConfig(block_private_ips=True))

@@ -81,11 +81,14 @@ def get_session(ctx: ProxyContext) -> cffi_requests.Session[Any]:
 def release_session(ctx: ProxyContext, session: cffi_requests.Session[Any], *, healthy: bool = True) -> None:
     """Release a session back to the pool if healthy; otherwise close and discard."""
     ctx.stats.record_session_released()
-    if healthy and not ctx.session_pool.full():
-        ctx.session_pool.put_nowait(session)
-    else:
-        with contextlib.suppress(Exception):
-            session.close()
+    if healthy:
+        try:
+            ctx.session_pool.put_nowait(session)
+            return
+        except queue.Full:
+            pass
+    with contextlib.suppress(Exception):
+        session.close()
 
 
 def _issue_request(
@@ -117,7 +120,7 @@ def _issue_request(
     request_headers: dict[str, str | None] = dict(out_headers)
     if ctx.config.header_mode != "passthrough":
         # Explicitly suppress any profile-default Cache-Control (e.g. curl_cffi
-        # 0.17.0's chrome152 ships a reload capture artifact `cache-control:
+        # 0.17.x's chrome152/chrome154 ship a reload capture artifact `cache-control:
         # max-age=0` at the end of its default header list). Setting None tells
         # curl_cffi/libcurl to omit the header rather than emitting a default.
         request_headers["Cache-Control"] = None

@@ -549,3 +549,91 @@ class TestRawTunnel:
         finally:
             server.shutdown()
             ctx_guard.clear_session_pool()
+
+
+class TestConnectSecurityHardening:
+    @pytest.mark.parametrize(
+        "smuggled_target",
+        [
+            "@169.254.169.254/latest/meta-data/",
+            "@blocked.example/secret",
+            ":8443/admin",
+            ".blocked.example/",
+            "https://blocked.example/path",
+        ],
+    )
+    def test_mitm_rejects_non_origin_form_request_target(self, mitm_proxy, smuggled_target: str):
+        """Non-origin-form request targets inside MITM must be rejected with 400 so they cannot smuggle URL host/port."""
+        _, proxy_url, ca_dir = mitm_proxy
+        called = False
+
+        def should_not_be_called(*args, **kwargs):
+            nonlocal called
+            called = True
+            return _FakeResponse()
+
+        with patch("impersonate_proxy.server.do_request", should_not_be_called):
+            tls = _open_tunnel(proxy_url, "allowed.test", ca_dir)
+            try:
+                tls.sendall(f"GET {smuggled_target} HTTP/1.1\r\nHost: allowed.test\r\n\r\n".encode())
+                status, _ = _read_response(tls)
+            finally:
+                tls.close()
+        assert status == 400
+        assert not called
+
+    def test_mitm_allows_options_asterisk(self, mitm_proxy):
+        """OPTIONS * is valid per RFC 9110 and must remain accepted."""
+        _, proxy_url, ca_dir = mitm_proxy
+        with patch("impersonate_proxy.server.do_request", lambda *a, **k: _FakeResponse()):
+            tls = _open_tunnel(proxy_url, "allowed.test", ca_dir)
+            try:
+                tls.sendall(b"OPTIONS * HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
+                status, _ = _read_response(tls)
+            finally:
+                tls.close()
+        assert status == 200
+
+    def test_mitm_rejects_excessive_headers_and_unsupported_te(self, mitm_proxy):
+        """Excessive headers, malformed headers, and unsupported Transfer-Encoding must return 400."""
+        _, proxy_url, ca_dir = mitm_proxy
+        with patch("impersonate_proxy.server.do_request", lambda *a, **k: _FakeResponse()):
+            # Too many headers (> 128)
+            tls = _open_tunnel(proxy_url, "allowed.test", ca_dir)
+            try:
+                many_headers = "".join(f"X-H-{i}: val\r\n" for i in range(140))
+                tls.sendall(f"GET / HTTP/1.1\r\nHost: allowed.test\r\n{many_headers}\r\n".encode())
+                status, _ = _read_response(tls)
+            finally:
+                tls.close()
+            assert status == 400
+
+            # Unsupported non-chunked Transfer-Encoding
+            tls = _open_tunnel(proxy_url, "allowed.test", ca_dir)
+            try:
+                tls.sendall(b"POST / HTTP/1.1\r\nHost: allowed.test\r\nTransfer-Encoding: gzip\r\n\r\n")
+                status, _ = _read_response(tls)
+            finally:
+                tls.close()
+            assert status == 400
+
+            # Signed Content-Length (+5) rejected
+            tls = _open_tunnel(proxy_url, "allowed.test", ca_dir)
+            try:
+                tls.sendall(b"POST / HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: +5\r\n\r\nhello")
+                status, _ = _read_response(tls)
+            finally:
+                tls.close()
+            assert status == 400
+
+    @pytest.mark.parametrize("bad_target", [":443", "example.com:0", "example.com:70000", "::1"])
+    def test_connect_rejects_invalid_authority_and_port(self, mitm_proxy, bad_target: str):
+        _, proxy_url, _ = mitm_proxy
+        port = int(proxy_url.rsplit(":", 1)[1])
+        raw = socket.create_connection(("127.0.0.1", port), timeout=10)
+        try:
+            raw.sendall(f"CONNECT {bad_target} HTTP/1.1\r\nHost: {bad_target}\r\n\r\n".encode())
+            status, _ = _read_response(raw)
+        finally:
+            raw.close()
+        assert status == 400

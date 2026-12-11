@@ -746,10 +746,12 @@ def test_config_invalid_impersonate_target_lists_alternatives(capsys):
         "chrome150",
         "chrome151",
         "chrome152",
+        "chrome154",
         "firefox147",
         "firefox153",
         "firefox154",
         "firefox155",
+        "firefox160",
     ],
 )
 def test_impersonate_profiles_valid_in_curl_cffi(browser_profile: str):
@@ -761,3 +763,34 @@ def test_impersonate_profiles_valid_in_curl_cffi(browser_profile: str):
         assert sess is not None
     finally:
         sess.close()
+
+
+def test_run_applies_session_pool_max_to_queue():
+    """run() must size target_ctx.session_pool.maxsize to session_pool_max (not stay stuck at 32)."""
+    from impersonate_proxy.context import ProxyContext
+
+    ctx = ProxyContext()
+    assert ctx.session_pool.maxsize == 32
+    with (
+        patch("socketserver.BaseServer.serve_forever", side_effect=KeyboardInterrupt),
+        patch("impersonate_proxy.cert_manager.init_ca"),
+    ):
+        impersonate_proxy.run(port=0, session_pool_max=7, ctx=ctx)
+    assert ctx.session_pool_max == 7
+    assert ctx.session_pool.maxsize == 7
+
+
+def test_release_session_handles_full_pool_race():
+    """release_session() must close excess sessions cleanly when the pool is full instead of raising queue.Full."""
+    from unittest.mock import MagicMock
+
+    from impersonate_proxy.context import ProxyConfig, ProxyContext
+    from impersonate_proxy.session_pool import release_session
+
+    ctx = ProxyContext(ProxyConfig(session_pool_max=1))
+    s1 = MagicMock()
+    s2 = MagicMock()
+    release_session(ctx, s1, healthy=True)
+    release_session(ctx, s2, healthy=True)
+    s1.close.assert_not_called()
+    s2.close.assert_called_once()

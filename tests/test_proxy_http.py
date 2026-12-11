@@ -631,3 +631,33 @@ class TestHealthcheck:
         )
         assert res_fail.returncode == 1
         assert "healthcheck failed" in res_fail.stderr
+
+    def test_plain_http_uses_http11_for_chunked_and_redacts_host_in_logs(self, upstream_server, caplog):
+        """Plain-HTTP chunked responses must declare HTTP/1.1, skip duplicate Connection headers, and redact host when debug=False."""
+        import logging
+
+        ctx = ProxyContext(ProxyConfig(debug=False, quiet=False))
+        server, proxy_url = _start_proxy_with_ctx(ctx)
+        port = int(proxy_url.rsplit(":", 1)[1])
+        try:
+            with caplog.at_level(logging.INFO, logger="impersonate-proxy"):
+                raw = socket.create_connection(("127.0.0.1", port), timeout=10)
+                try:
+                    raw.sendall(f"GET {upstream_server}/hello HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+                    buf = b""
+                    while b"\r\n\r\n" not in buf:
+                        chunk = raw.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                finally:
+                    raw.close()
+            header_block = buf.split(b"\r\n\r\n", 1)[0].decode("latin-1")
+            assert header_block.startswith("HTTP/1.1 200 ")
+            conn_headers = [line for line in header_block.splitlines() if line.lower().startswith("connection:")]
+            assert len(conn_headers) == 1
+            assert any("[redacted]" in rec.message for rec in caplog.records)
+            assert not any("to 127.0.0.1" in rec.message for rec in caplog.records)
+        finally:
+            server.shutdown()
+            ctx.clear_session_pool()

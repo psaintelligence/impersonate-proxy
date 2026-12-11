@@ -1,7 +1,7 @@
 """Realistic browser client-hint header fingerprints.
 
 The curl_cffi impersonation profiles scrub the User-Agent build number
-(e.g. ``Chrome/152.0.0.0``) and omit the full Sec-CH-UA family that a genuine
+(e.g. ``Chrome/154.0.0.0``) and omit the full Sec-CH-UA family that a genuine
 browser sends over HTTPS. This module supplies platform-coherent header sets
 that the proxy injects on top of curl_cffi's TLS impersonation so the resulting
 request looks like a real browser rather than a reconstructed identity.
@@ -16,11 +16,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 # Latest stable Chromium major this package is curated against. Keep in sync
-# with the newest supported curl_cffi chrome target (chrome152 as of 0.17.0).
+# with the newest supported curl_cffi chrome target (chrome154 as of 0.17.1).
 # For newer versions: extend _FINGERPRINTS with a new entry and bump DEFAULT_MAJOR.
-DEFAULT_MAJOR: int = 152
-# Real Chrome 152 Desktop Stable build (Windows/macOS security patch build).
-DEFAULT_BUILD: str = "152.0.7977.83"
+DEFAULT_MAJOR: int = 154
+# Real Chrome 154 Desktop Stable build (Windows/macOS security patch build).
+DEFAULT_BUILD: str = "154.0.8037.98"
 
 # Canonical HTTP/2 header order for a desktop-Chrome navigation request. Mirrors
 # what genuine Chrome emits; unused headers are appended by curl_cffi after this
@@ -158,9 +158,20 @@ def _firefox(major: int, platform_ua: str) -> BrowserFingerprint:
 # Windows NT 10.0; Win64; x64 is the most common desktop shape; explicit
 # ``*_macos`` targets keep macOS platform coherence.
 _FINGERPRINTS: dict[str, BrowserFingerprint] = {
+    "chrome154": _chrome(
+        154,
+        DEFAULT_BUILD,
+        "Windows NT 10.0; Win64; x64",
+        "Windows",
+        "10.0.0",
+        grease_brand="Not A(Brand",
+        grease_version="99",
+        brand_order=("chromium", "chrome", "grease"),
+    ),
     "chrome152": _chrome(
         152,
-        DEFAULT_BUILD,
+        # Real Chrome 152 Desktop Stable build (Windows/macOS security patch build).
+        "152.0.7977.83",
         "Windows NT 10.0; Win64; x64",
         "Windows",
         "10.0.0",
@@ -170,7 +181,7 @@ _FINGERPRINTS: dict[str, BrowserFingerprint] = {
     ),
     "chrome152_macos": _chrome(
         152,
-        DEFAULT_BUILD,
+        "152.0.7977.83",
         "Macintosh; Intel Mac OS X 10_15_7",
         "macOS",
         "15.6.0",
@@ -224,6 +235,7 @@ _FINGERPRINTS: dict[str, BrowserFingerprint] = {
         grease_version="24",
         brand_order=("chromium", "grease", "chrome"),
     ),
+    "firefox160": _firefox(160, "Windows NT 10.0; Win64; x64"),
     "firefox155": _firefox(155, "Windows NT 10.0; Win64; x64"),
     "firefox154": _firefox(154, "Windows NT 10.0; Win64; x64"),
     "firefox153": _firefox(153, "Windows NT 10.0; Win64; x64"),
@@ -233,8 +245,8 @@ _FINGERPRINTS: dict[str, BrowserFingerprint] = {
 # curl_cffi's bare aliases ("chrome"/"firefox" default to the newest supported
 # target; mirror curl_cffi's own DEFAULT_* resolution).
 _ALIASES: dict[str, str] = {
-    "chrome": "chrome152",
-    "firefox": "firefox155",
+    "chrome": "chrome154",
+    "firefox": "firefox160",
 }
 
 

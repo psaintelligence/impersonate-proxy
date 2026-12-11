@@ -15,8 +15,8 @@ The proxy delegates TLS impersonation to `curl_cffi` but must override the
 **header layer**. curl_cffi's impersonation profiles ship two tells that a
 fingerprint service (Cloudflare, browserleaks, etc.) can detect:
 
-1. **Scrubbed UA build** — e.g. `Chrome/152.0.0.0`. Real browsers send a full
-   build like `Chrome/152.0.7977.83`. The `.0.0.0` suffix is the classic
+1. **Scrubbed UA build** — e.g. `Chrome/154.0.0.0`. Real browsers send a full
+   build like `Chrome/154.0.8037.98`. The `.0.0.0` suffix is the classic
    placeholder value proxy tools emit.
 2. **Incomplete Sec-CH-UA family** — only the basic triplets
    (`Sec-CH-UA`, `Sec-CH-UA-Mobile`, `Sec-CH-UA-Platform`). A real desktop
@@ -35,10 +35,10 @@ partial client hints — no genuine browser sends that. Both must be coherent.
 
 A real browser is internally consistent. These must ALL agree, or it's a tell:
 
-- `User-Agent` build (e.g. `152.0.7977.83`) must match the version in
+- `User-Agent` build (e.g. `154.0.8037.98`) must match the version in
   `Sec-CH-UA-Full-Version-List` ("Chromium" and "Google Chrome" entries).
-- `User-Agent` major (e.g. `152`) must match the major in base `Sec-CH-UA`
-  (the src-ch-ua triplet). A mismatch here (150-vs-152) is an instant tell.
+- `User-Agent` major (e.g. `154`) must match the major in base `Sec-CH-UA`
+  (the src-ch-ua triplet). A mismatch here (152-vs-154) is an instant tell.
 - `User-Agent` platform token (e.g. `Windows NT 10.0; Win64; x64`) must match
   `Sec-CH-UA-Platform` (`"Windows"`) and `Sec-CH-UA-Platform-Version`
   (`"10.0.0"`). A Windows UA with `Sec-CH-UA-Platform: "macOS"` is a bot tell.
@@ -120,7 +120,7 @@ For ad-hoc manual inspection of the low-level TLS/HTTP2 fingerprint (JA3/JA4/Aka
 cd /tmp && UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy \
   uv run --no-project --with "curl_cffi==<VERSION>" python - <<'PY'
 from curl_cffi import requests as cffi_requests
-s = cffi_requests.Session(impersonate="chrome150")
+s = cffi_requests.Session(impersonate="chrome154")
 r = s.get("https://tls.browserleaks.com/json")
 import json
 d = r.json()
@@ -147,6 +147,54 @@ profile-specific across chrome/firefox, and never reproduced against
   (curl 56/18), not handler errors; they are unreplayable at the proxy layer.
 - Prefer `tls.browserleaks.com/json` as the stable fallback for TLS-layer
   verification when peet.ws is flapping.
+
+## How to source build numbers & GREASE values for a new target
+
+When `curl_cffi` adds a new `chrome<MAJOR>` or `firefox<MAJOR>` target, never
+invent a build number or guess the GREASE brand string. Pull both from
+authoritative sources:
+
+### 1. Check `curl_cffi`'s defaults and captured `sec-ch-ua` GREASE triplet
+
+```bash
+cd /tmp && UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy \
+  uv run --no-project --with "curl_cffi==<VERSION>" python - <<'PY'
+from curl_cffi import requests as cffi_requests
+from curl_cffi.requests.impersonate import DEFAULT_CHROME, DEFAULT_FIREFOX
+
+print("DEFAULT_CHROME =", DEFAULT_CHROME, "| DEFAULT_FIREFOX =", DEFAULT_FIREFOX)
+for target in (DEFAULT_CHROME, DEFAULT_FIREFOX):
+    r = cffi_requests.Session(impersonate=target).get("https://tls.peet.ws/api/all", timeout=15)
+    print(f"=== {target} ===")
+    for f in r.json().get("http2", {}).get("sent_frames", []):
+        if f.get("frame_type") == "HEADERS":
+            for h in f.get("headers", []):
+                print(" ", h)
+PY
+```
+
+Copy `grease_brand`, `grease_version` (`8`, `24`, or `99`), and `brand_order`
+for `_chrome(...)` in `src/impersonate_proxy/fingerprint.py` verbatim from the
+captured `sec-ch-ua` header.
+
+### 2. Fetch an authentic Chrome Desktop Stable build for `<MAJOR>`
+
+Query Google's official Chromium Dash Releases API (returns JSON newest-first
+for that milestone):
+
+```bash
+curl -sS "https://chromiumdash.appspot.com/fetch_releases?channel=Stable&platform=Windows&milestone=<MAJOR>&num=3" \
+  | python3 -c 'import json, sys; print([(r["milestone"], r["version"]) for r in json.load(sys.stdin)])'
+```
+
+Pick the latest Stable version returned (e.g. `154.0.8037.98`) for
+`DEFAULT_BUILD` / `_FINGERPRINTS["chrome<MAJOR>"]`. If Chromium Dash is
+unreachable, fall back to `https://chromereleases.googleblog.com/` or
+`https://googlechromelabs.github.io/chrome-for-testing/known-good-versions.json`.
+
+For macOS variants (`chrome<MAJOR>_macos`), use the same Stable build (or
+query with `platform=Mac`). For Firefox targets, no build lookup is needed —
+desktop Firefox UAs always use `<MAJOR>.0` (`rv:<MAJOR>.0` == `Firefox/<MAJOR>.0`).
 
 ## After an upgrade, verify these specific regressions
 
@@ -175,7 +223,7 @@ When bumping `curl_cffi` (especially to a new major target like `chrome1xx`):
 
 ## Firefox curation rules (non-negotiable)
 
-Firefox targets (`firefox155`, `firefox154`, `firefox153`, `firefox147`, alias `firefox` -> `firefox155`) are curated **UA-only**:
+Firefox targets (`firefox160`, `firefox155`, `firefox154`, `firefox153`, `firefox147`, alias `firefox` -> `firefox160`) are curated **UA-only**:
 
 - Firefox sends **no** client hints — `to_headers()` must emit **only**
   `User-Agent` (checked by `test_headers_are_ua_only`). Never add
@@ -197,25 +245,25 @@ Firefox targets (`firefox155`, `firefox154`, `firefox153`, `firefox147`, alias `
 
 ## Current version facts (as of last verification)
 
-- `curl_cffi` pinned at `>=0.17.0` (ships `chrome151`/`chrome152` + `_macos`
-  variants and `firefox153`/`firefox154`/`firefox155`).
-- Bare `chrome` resolves to `chrome152`, default fingerprint = Chrome 152
-  `152.0.7977.83`, Windows / x64 / bitness 64 / `10.0.0`, with authentic
-  Chromium GREASE brand list (`"Chromium";v="152", "Not?A_Brand";v="24", "Google Chrome";v="152"`).
-- `chrome152` in `curl_cffi 0.17.0` ships a reload capture artifact
-  (`cache-control: max-age=0` at the end of its default header list);
+- `curl_cffi` pinned at `>=0.17.1` (ships `chrome151`/`chrome152` + `_macos`
+  variants, `chrome154`, and `firefox153`/`firefox154`/`firefox155`/`firefox160`).
+- Bare `chrome` resolves to `chrome154`, default fingerprint = Chrome 154
+  `154.0.8037.98`, Windows / x64 / bitness 64 / `10.0.0`, with authentic
+  Chromium GREASE brand list (`"Chromium";v="154", "Google Chrome";v="154", "Not A(Brand";v="99"`).
+- `chrome154` (like `chrome152`) in `curl_cffi 0.17.x` ships a reload capture
+  artifact (`cache-control: max-age=0` at the end of its default header list);
   `session_pool._issue_request` passes `"Cache-Control": None` in
   `cffi-defaults` mode to suppress profile-default `Cache-Control`.
 - Header order fixed via `extra_fp={"header_order": ...}` on every
   `fingerprint_real` request for Chrome; verified canonical on the wire via
   `tls.peet.ws/api/all`. Firefox targets send no `header_order` override
   (curl_cffi's captured order is already authentic).
-- Firefox curation: `fingerprint_for("firefox155")` / alias `firefox` →
-  UA-only fingerprint (`rv:155.0` == `Firefox/155.0`, Windows/Win64/x64);
+- Firefox curation: `fingerprint_for("firefox160")` / alias `firefox` →
+  UA-only fingerprint (`rv:160.0` == `Firefox/160.0`, Windows/Win64/x64);
   verified through the proxy on `tls.peet.ws/api/all` (UA reflects the pinned
-  Windows Firefox UA, no `sec-ch-ua` family present). Note that `firefox155`
-  in `curl_cffi 0.17.0` was captured from a fetch request (`priority: u=4`,
-  no `upgrade-insecure-requests`).
+  Windows Firefox UA, no `sec-ch-ua` family present; `firefox160` in
+  `curl_cffi 0.17.1` carries full navigation headers `priority: u=0, i` and
+  `upgrade-insecure-requests: 1`).
 - Verified coherent through the proxy against `whoami...`,
   `tls.browserleaks.com/json`, `tls.peet.ws/api/all`, and
   `cloudflare.com/cdn-cgi/trace` — the latter three automated in the

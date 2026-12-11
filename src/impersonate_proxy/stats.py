@@ -4,7 +4,9 @@ Counters are always active (negligible overhead); the metrics HTTP server is
 only started when ``--stats-port`` is given.
 """
 
+import ipaddress
 import logging
+import socket
 import threading
 from collections import Counter
 from dataclasses import dataclass
@@ -167,12 +169,24 @@ def render_metrics(snapshot: MetricsSnapshot) -> str:
 class _ThreadingMetricsServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
+    def __init__(self, server_address: tuple[str, int], RequestHandlerClass: type[BaseHTTPRequestHandler]):
+        try:
+            if ipaddress.ip_address(server_address[0].strip("[]")).version == 6:
+                self.address_family = socket.AF_INET6
+        except ValueError:
+            pass
+        super().__init__(server_address, RequestHandlerClass)
+
 
 def start_stats_server(ctx: "ProxyContext", host: str, port: int) -> HTTPServer:
     """Start a tiny HTTP server exposing Prometheus metrics at /metrics."""
     logger.info(f"Stats endpoint serving Prometheus metrics on {host}:{port}/metrics")
 
     class MetricsHandler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            super().setup()
+            self.connection.settimeout(10.0)
+
         def log_message(self, format: str, *args: object) -> None:
             pass
 

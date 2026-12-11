@@ -45,42 +45,44 @@ Here is the layout of the `.agents` folder:
 ## 🧩 Core Components
 
 ### 1. Design (`DESIGN.md`)
-* **[DESIGN.md](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/.agents/DESIGN.md)**: **CRITICAL.** Read this file before making any changes. It details:
-  * **Core Stack**: Python 3.12+, hatchling, curl_cffi, cryptography, and package management with `uv`.
-  * **Architectural Decisions**: In-memory CA Root generation and installation in system trust store; dynamic SSLContext server-side socket wrapper for MITM decryption; fallback to raw TCP tunnels.
-  * **Coding Standards**: Synchronous socket and connection loop handling, ruff-lint checked code, and strict isolation of virtual environment.
+* **[DESIGN.md](DESIGN.md)**: **CRITICAL.** Read this file before making any changes. It details:
+  * **Core Stack**: Python 3.12+, hatchling, `curl_cffi`, `cryptography`, `basedpyright`, `ruff`, `pytest`, and package management with `uv`.
+  * **Architectural Decisions**: Disk-persisted Root CA generation in `--ca-dir` (fail-closed on CA init failure, concurrency-safe `.generate-claim` lock); dynamic ECDSA P-256 leaf certs with expiring LRU `SSLContext` cache for MITM decryption; explicit raw TCP tunneling via `--raw-tunnel-host` (honoring `--upstream-proxy`).
+  * **Coding Standards**: Synchronous socket and connection loop handling, `ruff`-linted and `basedpyright`-strict-checked code, and strict isolation of virtual environments.
 
 ### 2. Rules (`rules/`)
-* **[dev-directory.md](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/.agents/rules/dev-directory.md)**: Prohibits interacting with the `_dev/` folder. The `_dev/` directory is an untracked developer scratch space and must be treated as invisible.
-* **[environment.md](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/.agents/rules/environment.md)**: Enforces that no local `.venv` directory is created inside the repository workspace. Virtual environments and cache paths must be redirected using standard prefix environment variables.
+* **[dev-directory.md](rules/dev-directory.md)**: Prohibits interacting with the `_dev/` folder. The `_dev/` directory is an untracked developer scratch space and must be treated as invisible.
+* **[environment.md](rules/environment.md)**: Enforces that no local `.venv` directory is created inside the repository workspace. Virtual environments and cache paths must be redirected using standard prefix environment variables.
 
 ### 3. Skills (`skills/`)
 These represent specialized instructions to guide your implementation:
-* **[architect-review](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/.agents/skills/architect-review/SKILL.md)**: Review system design, maintain architectural integrity, follow clean architecture practices.
-* **[caveman](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/.agents/skills/caveman/SKILL.md)**: Guidelines for ultra-compressed communication, reducing token usage while retaining maximum technical accuracy.
-* **[code-reviewer](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/.agents/skills/code-reviewer/SKILL.md)**: Guide for identifying security vulnerabilities, performance bottlenecks, error-handling bugs, and code styling standards.
-* **[karpathy-guidelines](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/.agents/skills/karpathy-guidelines/SKILL.md)**: Guidelines for avoiding LLM-specific coding pitfalls, focusing on simplicity, making surgical edits, and defining clear goals.
-* **[python-pro](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/.agents/skills/python-pro/SKILL.md)**: Best practices for Python 3.12+, clean type hints, modern formatting, and testing patterns.
-* **[uv-testing](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/.agents/skills/uv-testing/SKILL.md)**: Reinforces instructions for running testing commands under isolated execution environments.
-* **[vulnerability-scanner](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/.agents/skills/vulnerability-scanner/SKILL.md)**: Provides threat modeling patterns, OWASP 2025 guidelines, supply chain safety rules, and validation tools.
+* **[architect-review](skills/architect-review/SKILL.md)**: Review system design, maintain architectural integrity, follow clean architecture practices.
+* **[caveman](skills/caveman/SKILL.md)**: Guidelines for ultra-compressed communication, reducing token usage while retaining maximum technical accuracy.
+* **[code-reviewer](skills/code-reviewer/SKILL.md)**: Guide for identifying security vulnerabilities, performance bottlenecks, error-handling bugs, and code styling standards.
+* **[karpathy-guidelines](skills/karpathy-guidelines/SKILL.md)**: Guidelines for avoiding LLM-specific coding pitfalls, focusing on simplicity, making surgical edits, and defining clear goals.
+* **[python-pro](skills/python-pro/SKILL.md)**: Best practices for Python 3.12+, clean type hints, modern formatting, and testing patterns.
+* **[uv-testing](skills/uv-testing/SKILL.md)**: Reinforces instructions for running testing commands under isolated execution environments.
+* **[vulnerability-scanner](skills/vulnerability-scanner/SKILL.md)**: Provides threat modeling patterns, OWASP 2025 guidelines, supply chain safety rules, and validation tools.
 
 ### 4. Workflows (`workflows/`)
-* **[post-implementation-verification.md](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/.agents/workflows/post-implementation-verification.md)**: A step-by-step verification checklist to execute when concluding a task.
-* **[uv-commands.md](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/.agents/workflows/uv-commands.md)**: Explains the required environment variables prefix setup to protect the codebase workspace from `.venv` folder contamination.
+* **[fingerprint-verification.md](workflows/fingerprint-verification.md)**: Step-by-step fingerprint integrity verification after `curl_cffi` or impersonation target changes.
+* **[post-implementation-verification.md](workflows/post-implementation-verification.md)**: A step-by-step verification checklist to execute when concluding a task.
+* **[uv-commands.md](workflows/uv-commands.md)**: Explains the required environment variables prefix setup to protect the codebase workspace from `.venv` folder contamination.
 
 ---
 
 ## 🛠 Standard Agent Workflow
 
-1. **Understand Goals & Architecture**: Read the project's [README.md](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/README.md) and [DESIGN.md](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/.agents/DESIGN.md).
-2. **Consult Rules & Skills**: Follow [dev-directory.md](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/.agents/rules/dev-directory.md) and [environment.md](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/.agents/rules/environment.md). Check corresponding skill guidelines in the `skills/` folder if you are modifying core architecture, complex Python constructs, or security-sensitive code.
-3. **Execute & Test**: Make edits, and run the test suite using the isolated environment variables pattern detailed in [uv-commands.md](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/.agents/workflows/uv-commands.md):
+1. **Understand Goals & Architecture**: Read the project's [README.md](../README.md) and [DESIGN.md](DESIGN.md).
+2. **Consult Rules & Skills**: Follow [dev-directory.md](rules/dev-directory.md) and [environment.md](rules/environment.md). Check corresponding skill guidelines in the `skills/` folder if you are modifying core architecture, complex Python constructs, or security-sensitive code.
+3. **Execute & Test**: Make edits, and run the test suite via `make test` or the isolated environment variables pattern detailed in [uv-commands.md](workflows/uv-commands.md):
    ```bash
    UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --extra dev pytest
    ```
-4. **Lint and Format**: Check code compliance and formatting using:
+4. **Lint, Format & Typecheck**: Check code compliance, formatting, and strict types via `make lint`, `make typecheck`, or:
    ```bash
-   UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --extra dev ruff check .
-   UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --extra dev ruff check --fix .
+   UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --extra dev ruff check src tests docker
+   UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --extra dev ruff format --check src tests docker
+   UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --extra dev basedpyright
    ```
-5. **Verify**: Follow the [post-implementation-verification.md](file:///home/ndejong/.local/transit2025a/cyberco-projects/impersonate-proxy/.agents/workflows/post-implementation-verification.md) steps before submitting code changes.
+5. **Verify**: Follow the [post-implementation-verification.md](workflows/post-implementation-verification.md) steps (and [fingerprint-verification.md](workflows/fingerprint-verification.md) for `curl_cffi`/fingerprint changes) before submitting code changes.
