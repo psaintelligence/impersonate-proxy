@@ -7,6 +7,10 @@ updates:
       day: "monday"
       time: "04:00"
       timezone: "UTC"
+    cooldown:
+      default-days: 14
+      exclude:
+        - "psaintelligence/*"
     groups:
       github-actions:
         patterns:
@@ -21,6 +25,8 @@ updates:
       day: "monday"
       time: "04:00"
       timezone: "UTC"
+    cooldown:
+      default-days: 14
     groups:
       python-deps:
         patterns:
@@ -35,6 +41,8 @@ updates:
       day: "monday"
       time: "04:00"
       timezone: "UTC"
+    cooldown:
+      default-days: 14
     groups:
       docs-deps:
         patterns:
@@ -49,6 +57,8 @@ updates:
       day: "monday"
       time: "04:00"
       timezone: "UTC"
+    cooldown:
+      default-days: 14
     groups:
       docker-base:
         patterns:
