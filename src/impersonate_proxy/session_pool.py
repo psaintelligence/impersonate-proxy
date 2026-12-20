@@ -1,11 +1,14 @@
 """Session pool management for upstream curl_cffi requests."""
 
 import contextlib
+import ipaddress
 import logging
 import queue
+import urllib.parse
 import warnings
 from typing import Any
 
+from curl_cffi import CurlOpt
 from curl_cffi import requests as cffi_requests
 from curl_cffi.utils import CurlCffiWarning
 
@@ -91,6 +94,31 @@ def release_session(ctx: ProxyContext, session: cffi_requests.Session[Any], *, h
         session.close()
 
 
+def _build_resolve_entries(url: str, resolve_ips: list[str]) -> list[str] | None:
+    """Build libcurl ``CURLOPT_RESOLVE`` entries pinning a URL's hostname to validated IPs.
+
+    Returns ``None`` for IP-literal URLs (no DNS lookup occurs) or empty inputs.
+    Removes any prior cache entry (``-host:port``) before adding the validated
+    entry (``+host:port:ip[,ip...]``) so stale DNS cache entries cannot bypass
+    ``--block-private-ips``.
+    """
+    if not resolve_ips:
+        return None
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname
+    if not host:
+        return None
+    try:
+        ipaddress.ip_address(host)
+        return None
+    except ValueError:
+        pass
+    scheme = (parsed.scheme or "").lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    formatted_ips = ",".join(f"[{ip}]" if ":" in ip else ip for ip in resolve_ips)
+    return [f"-{host}:{port}", f"+{host}:{port}:{formatted_ips}"]
+
+
 def _issue_request(
     ctx: ProxyContext,
     session: cffi_requests.Session[Any],
@@ -99,6 +127,7 @@ def _issue_request(
     headers: dict[str, str],
     body: bytes | None,
     allow_redirects: bool,
+    resolve_ips: list[str] | None = None,
 ) -> cffi_requests.Response:
     """Issue one request on the given session and wire its close() to the pool."""
     if ctx.config.header_mode == "passthrough":
@@ -128,19 +157,31 @@ def _issue_request(
         {"http": ctx.config.upstream_proxy, "https": ctx.config.upstream_proxy} if ctx.config.upstream_proxy else None
     )
     timeout = (ctx.config.connect_timeout, ctx.config.read_timeout)
-    # curl_cffi's stubs leave Session.request's return type unannotated; pin it
-    # so the rest of this module is fully typed.
-    resp: cffi_requests.Response = session.request(  # pyright: ignore[reportUnknownMemberType]
-        method=method,  # pyright: ignore[reportArgumentType]  # curl_cffi's HttpMethod literal is narrower than the HTTP method grammar it accepts at runtime
-        url=url,
-        headers=request_headers,
-        data=body,
-        timeout=timeout,
-        proxies=proxies,  # pyright: ignore[reportArgumentType]  # curl_cffi's ProxySpec TypedDict stub rejects the runtime-accepted scheme-keyed dict
-        allow_redirects=allow_redirects,
-        stream=True,
-        extra_fp=extra_fp,  # pyright: ignore[reportArgumentType]  # curl_cffi's ExtraFpDict stub keys are stricter than the documented runtime dict
+    resolve_entries = (
+        _build_resolve_entries(url, resolve_ips) if resolve_ips and not ctx.config.upstream_proxy else None
     )
+    prev_curl_options: dict[CurlOpt, Any] = dict(session.curl_options or {})
+    if resolve_entries:
+        merged_options: dict[CurlOpt, Any] = dict(prev_curl_options)
+        merged_options[CurlOpt.RESOLVE] = resolve_entries
+        session.curl_options = merged_options
+    try:
+        # curl_cffi's stubs leave Session.request's return type unannotated; pin it
+        # so the rest of this module is fully typed.
+        resp: cffi_requests.Response = session.request(  # pyright: ignore[reportUnknownMemberType]
+            method=method,  # pyright: ignore[reportArgumentType]  # curl_cffi's HttpMethod literal is narrower than the HTTP method grammar it accepts at runtime
+            url=url,
+            headers=request_headers,
+            data=body,
+            timeout=timeout,
+            proxies=proxies,  # pyright: ignore[reportArgumentType]  # curl_cffi's ProxySpec TypedDict stub rejects the runtime-accepted scheme-keyed dict
+            allow_redirects=allow_redirects,
+            stream=True,
+            extra_fp=extra_fp,  # pyright: ignore[reportArgumentType]  # curl_cffi's ExtraFpDict stub keys are stricter than the documented runtime dict
+        )
+    finally:
+        if resolve_entries:
+            session.curl_options = prev_curl_options
     orig_close = resp.close
     session_released = False
 
@@ -168,6 +209,7 @@ def do_request(
     headers: dict[str, str],
     body: bytes | None,
     allow_redirects: bool = False,
+    resolve_ips: list[str] | None = None,
 ) -> cffi_requests.Response | None:
     """Issue a request via curl_cffi with TLS impersonation using ProxyContext.
 
@@ -180,9 +222,9 @@ def do_request(
     for attempt in range(attempts):
         session = get_session(ctx)
         try:
-            return _issue_request(ctx, session, method, url, headers, body, allow_redirects)
+            return _issue_request(ctx, session, method, url, headers, body, allow_redirects, resolve_ips=resolve_ips)
         except Exception as e:
-            logger.error(f"Upstream request failed for {ctx.show_identifying(url)}: {e}")
+            logger.error(f"Upstream request failed for {ctx.show_identifying(url)}: {ctx.format_error(e)}")
             release_session(ctx, session, healthy=False)
             if attempt + 1 < attempts:
                 logger.debug(f"Retrying {method} {ctx.show_identifying(url)} on a fresh session")

@@ -9,7 +9,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from curl_cffi import CurlShare
+from curl_cffi import CurlError, CurlShare
 
 from impersonate_proxy.stats import ProxyStats
 
@@ -72,6 +72,12 @@ class ProxyConfig:
         if self.log_format not in ("text", "json"):
             logger.warning("Unknown log_format=%r; falling back to 'text'.", self.log_format)
             self.log_format = "text"
+        if self.block_private_ips and self.dns:
+            logger.warning(
+                "Both --block-private-ips and --dns are configured: SSRF protection resolves and pins "
+                "target IPs via the system resolver before forwarding, bypassing custom --dns/DoH for "
+                "SSRF-checked direct connections to prevent split-horizon bypasses."
+            )
 
 
 class ProxyContext:
@@ -109,6 +115,20 @@ class ProxyContext:
     def show_identifying(self, val: str) -> str:
         """Return val if debug mode is active, otherwise '[redacted]'."""
         return val if self.config.debug else "[redacted]"
+
+    def format_error(self, exc: BaseException) -> str:
+        """Return full exception details in debug mode, or a redacted class/code summary otherwise.
+
+        Prevents target hostnames, IPs, URLs, or upstream proxy details embedded in
+        libcurl / OS exception strings from leaking into logs when ``debug=False``.
+        """
+        if self.config.debug:
+            return str(exc)
+        if isinstance(exc, CurlError):
+            return f"{type(exc).__name__}(code={exc.code})"
+        if isinstance(exc, OSError) and exc.errno is not None:
+            return f"{type(exc).__name__}(errno={exc.errno})"
+        return type(exc).__name__
 
     def clear_session_pool(self) -> None:
         """Close and clear all idle sessions in the pool, then release CurlShare if unused."""

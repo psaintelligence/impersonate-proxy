@@ -23,8 +23,13 @@ class TestCertCache:
             yield
 
     def test_init_ca(self, ctx: ProxyContext):
+        from cryptography import x509
+
         assert ctx.ca_key is not None
         assert ctx.ca_cert is not None
+        bc = ctx.ca_cert.extensions.get_extension_for_class(x509.BasicConstraints)
+        assert bc.critical is True
+        assert bc.value == x509.BasicConstraints(ca=True, path_length=0)
 
     def test_init_ca_saves_and_loads(self):
         fresh_ctx = ProxyContext(ProxyConfig())

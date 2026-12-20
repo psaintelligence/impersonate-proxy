@@ -78,7 +78,7 @@ The proxy caps the client request body it will buffer, per request: `--max-body-
 
 - `--block-host example.com,ads.example.net` (env `IMPERSONATE_PROXY_BLOCK_HOST`) refuses requests to listed hostnames with `403 Forbidden` — before any tunnel is established (CONNECT) or upstream request is issued (plain HTTP). Matching is case-insensitive and suffix-aware: an entry `example.com` blocks `example.com` itself and every `*.example.com` subdomain, but not `notexample.com`.
 - `--raw-tunnel-host pinned.example.com` (env `IMPERSONATE_PROXY_RAW_TUNNEL_HOST`) bypasses MITM decryption on `CONNECT` and relays raw TCP bytes instead (useful for certificate-pinned apps or WebSocket endpoints), while still honoring `--allow-from`, `--proxy-auth`, `--block-host`, `--block-private-ips`, and `--upstream-proxy` (tunneling through HTTP/HTTPS upstream proxies via `CONNECT`, or refusing unsupported upstream proxy schemes with `502`).
-- `--block-private-ips` (env `IMPERSONATE_PROXY_BLOCK_PRIVATE_IPS=true`) blocks requests targeting private, loopback, link-local (`169.254.169.254` cloud metadata), CGNAT, ULA, or multicast IP addresses (including hostnames resolving to them) with `403`.
+- `--block-private-ips` (env `IMPERSONATE_PROXY_BLOCK_PRIVATE_IPS=true`) resolves each target once, refuses private, loopback, link-local (`169.254.169.254` cloud metadata), CGNAT, ULA, or multicast IP addresses with `403`, and pins the validated IP(s) on the outgoing connection (`CURLOPT_RESOLVE` for MITM/plain-HTTP, direct connect for raw tunnels) to prevent DNS rebinding TOCTOU and custom `--dns`/DoH split-horizon bypasses.
 - `--block-host`, `--allow-from`, and `--raw-tunnel-host` accept `@/path/to/file` entries and reload live on `SIGHUP`.
 
 ---
@@ -100,8 +100,11 @@ unauthenticated open relay:
 - **`--allow-from`** (env `IMPERSONATE_PROXY_ALLOW_FROM`): a comma-separated
   client allowlist. Entries are either bare IPs — matched via the same
   `/24` (IPv4) or `/64` (IPv6) auto-netblock used in logging — or explicit CIDR
-  netblocks (`10.0.0.0/8`). Clients outside the list receive `403`; an
+  netblocks (`10.0.0.0/8`, `192.168.1.7/32`). Clients outside the list receive `403`; an
   unverifiable client address is denied while an allowlist is active.
+
+  !!! warning "Bare IP entries match a full `/24` or `/64`"
+      Passing a bare IP like `--allow-from 192.168.1.7` authorizes every host in `192.168.1.0/24` (or the `/64` prefix for IPv6). Always use `/32` (IPv4) or `/128` (IPv6) when restricting access to a single host.
 
 Both are off by default: local usage and existing Docker flows are unchanged.
 
@@ -110,8 +113,11 @@ Both are off by default: local usage and existing Docker flows are unchanged.
 ## 3c. Optional Stats Endpoint (Prometheus)
 
 `--stats-port PORT` (env `IMPERSONATE_PROXY_STATS_PORT`, off by default) starts
-a tiny HTTP server serving Prometheus text-format metrics at `/metrics`, bound
-to the same host as the proxy:
+a bounded HTTP server serving Prometheus text-format metrics at `/metrics`. It
+binds to `127.0.0.1` (loopback-only) by default so exposing the proxy on
+`--host 0.0.0.0` does not accidentally expose unauthenticated metrics; override
+explicitly with `--stats-host` (`IMPERSONATE_PROXY_STATS_HOST`) when remote
+scraping is required:
 
 | Metric | Type | Meaning |
 |--------|------|---------|
@@ -154,7 +160,7 @@ The proxy therefore exposes **two mutually-exclusive header modes** plus an orth
 
 | Mode | Flag | Env var | Behaviour |
 |------|------|---------|-----------|
-| **cffi-defaults** (default) | `--cffi-defaults` | `IMPERSONATE_PROXY_HEADER_MODE=cffi-defaults` | **Strip** browser-shape headers (`User-Agent`, `Sec-Ch-Ua-*`, `Accept-Encoding`, `Priority`, `TE`, `Upgrade-Insecure-Requests`, `Sec-Fetch-User`) from the client so curl_cffi injects the correct current browser values; **drop** bot-tell headers (`Cache-Control`, `DNT`, `Connection`); **preserve** request-specific headers (`Cookie`, `Authorization`, `Referer`, `Content-Type`, `If-*`, `Range`, `Host`) and shape-dependent headers (`Accept`, `Sec-Fetch-Dest/Mode/Site`, real `Accept-Language`). |
+| **cffi-defaults** (default) | `--cffi-defaults` | `IMPERSONATE_PROXY_HEADER_MODE=cffi-defaults` | **Strip** browser-shape headers (`User-Agent`, `Sec-Ch-Ua-*`, `Accept-Encoding`, `Priority`, `TE`, `Upgrade-Insecure-Requests`, `Sec-Fetch-User`) from the client so curl_cffi injects the correct current browser values; **drop** bot-tell headers (`Cache-Control`, `DNT`, `Connection`); **preserve** request-specific headers (`Cookie`, `Authorization`, `Referer`, `Content-Type`, `If-*`, `Range`) and shape-dependent headers (`Accept`, `Sec-Fetch-Dest/Mode/Site`, real `Accept-Language`). (`Host` is stripped as hop-by-hop and derived from the target URL by `curl_cffi`.) |
 | **passthrough** | `--passthrough-headers` | `IMPERSONATE_PROXY_HEADER_MODE=passthrough` | Forward client headers untouched (curl_cffi only manages TLS). You are fully responsible for header/TLS consistency. For advanced users. |
 
 ### `--strip-client-leak-headers` (orthogonal)
@@ -181,7 +187,7 @@ curl_cffi (with `default_headers=True`, the project's default) automatically inj
 1. **Strips** browser-shape headers the client should not own (`User-Agent`, the full `Sec-Ch-Ua*` family, `Accept-Encoding`, `Upgrade-Insecure-Requests`, `Sec-Fetch-User`, `Priority`, `TE`) so curl_cffi's profile defaults and curated fingerprints shine through.
 2. **Drops** bot-tell headers (`Cache-Control`, `DNT`, `Connection` — the last with a warning because curl_cffi manages HTTP/2 connection state itself).
 3. **Strips** `Accept-Language` only when the client sent the literal `*` (a bot tell); real values like `en-US,en;q=0.9` are preserved.
-4. **Preserves** everything else: request-specific headers (`Host`, `Cookie`, `Authorization`, `Referer`, `Origin`, `Content-Type`, `Content-Length`, `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, `Range`) and shape-dependent headers curl_cffi cannot infer — `Accept` (nav vs XHR), `Sec-Fetch-Dest/Mode/Site`. A non-browser XHR client (e.g. httpx) correctly sends `Sec-Fetch-Mode: cors` on its XHR requests; preserving it keeps the request XHR-shaped. Forcing curl_cffi's nav-style defaults onto an XHR request would itself be a bot tell.
+4. **Preserves** everything else: request-specific headers (`Cookie`, `Authorization`, `Referer`, `Origin`, `Content-Type`, `Content-Length`, `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, `Range`) and shape-dependent headers curl_cffi cannot infer — `Accept` (nav vs XHR), `Sec-Fetch-Dest/Mode/Site`. (`Host` is stripped as hop-by-hop by the proxy and derived from the request target URL by `curl_cffi`.) A non-browser XHR client (e.g. httpx) correctly sends `Sec-Fetch-Mode: cors` on its XHR requests; preserving it keeps the request XHR-shaped. Forcing curl_cffi's nav-style defaults onto an XHR request would itself be a bot tell.
 
 The Chrome and Firefox header sets curl_cffi injects are sourced from the [curl-impersonate signature files](https://github.com/lexiforest/curl-impersonate/tree/main/tests/signatures) and track the latest default profiles (`chrome154`, `firefox160` as of curl_cffi >= 0.17.1). The proxy no longer hardcodes them.
 
@@ -236,4 +242,12 @@ With `--cffi-defaults` (default), the User-Agent is always stripped so curl_cffi
 
 ## 5. Sensitive Header & Target Redaction in Logs
 
-The proxy always redacts sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `Token`, `X-Api-Key`) from log output — even when `--debug` is active. Target hostnames and URLs are redacted to `[redacted]` by default and only unredacted when `--debug` mode is enabled.
+The proxy always redacts sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `Token`, `X-Api-Key`) from log output — even when `--debug` is active.
+
+When `--debug` is **off** (the default):
+
+- Target hostnames, URLs, and CA directory paths are redacted to `[redacted]`.
+- Upstream/transport exceptions (including `CurlError` messages that may embed target hostnames, IPs, URLs, or upstream proxy credentials) are logged as redacted exception class and numeric code only (e.g. `CurlError(code=6)`).
+- Client IP addresses are logged as `/24` (IPv4) or `/64` (IPv6) netblocks rather than exact host IPs.
+
+Enable `--debug` (`IMPERSONATE_PROXY_DEBUG=true`) only when troubleshooting — it unredacts target URLs, hostnames, paths, and raw transport error strings in logs (sensitive header values remain redacted).

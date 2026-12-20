@@ -71,8 +71,9 @@ def cffi_defaults_headers(headers: dict[str, str]) -> dict[str, str]:
     headers (Cache-Control, DNT, Connection). Special-case ``Accept-Language: *``
     (a bot tell) by stripping it; preserve real Accept-Language values. Preserve
     everything else — request-specific headers (Cookie, Authorization, Referer,
-    Content-Type, If-*, Range, Host) and shape-dependent headers (Accept,
-    Sec-Fetch-Dest/Mode/Site) that curl_cffi cannot infer.
+    Content-Type, If-*, Range) and shape-dependent headers (Accept,
+    Sec-Fetch-Dest/Mode/Site) that curl_cffi cannot infer (Host is stripped as
+    hop-by-hop by server.py and derived from the target URL by curl_cffi).
 
     Returns a new dict; the input is not mutated.
     """

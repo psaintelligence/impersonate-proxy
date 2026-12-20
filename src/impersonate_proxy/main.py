@@ -174,6 +174,45 @@ def _impersonate_error_message(target: str) -> str | None:
     return f"--impersonate {target!r} is not a valid curl_cffi target. Valid targets:\n{listing}"
 
 
+def _resolve_env_int(parser: argparse.ArgumentParser, cli_value: int | None, env_var: str, default: int) -> int:
+    """Resolve an integer CLI/env option, failing cleanly via ``parser.error()`` on invalid env values."""
+    if cli_value is not None:
+        return cli_value
+    raw = os.environ.get(env_var)
+    if raw is None:
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        parser.error(f"Invalid integer value for {env_var}: {raw!r}")
+
+
+def _resolve_env_optional_int(parser: argparse.ArgumentParser, cli_value: int | None, env_var: str) -> int | None:
+    """Resolve an optional integer CLI/env option (empty string resolves to None)."""
+    if cli_value is not None:
+        return cli_value
+    raw = os.environ.get(env_var)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError:
+        parser.error(f"Invalid integer value for {env_var}: {raw!r}")
+
+
+def _resolve_env_float(parser: argparse.ArgumentParser, cli_value: float | None, env_var: str, default: float) -> float:
+    """Resolve a float CLI/env option, failing cleanly via ``parser.error()`` on invalid env values."""
+    if cli_value is not None:
+        return cli_value
+    raw = os.environ.get(env_var)
+    if raw is None:
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError:
+        parser.error(f"Invalid numeric value for {env_var}: {raw!r}")
+
+
 def run(
     host: str = "127.0.0.1",
     port: int = 8899,
@@ -198,6 +237,7 @@ def run(
     proxy_auth: str | None = None,
     allow_from: tuple[str, ...] = (),
     stats_port: int | None = None,
+    stats_host: str = "127.0.0.1",
     max_threads: int = 0,
     reload_sources: dict[str, str] | None = None,
     ctx: ProxyContext | None = None,
@@ -245,22 +285,26 @@ def run(
     if stats_port:
         from impersonate_proxy.stats import start_stats_server
 
-        stats_server = start_stats_server(target_ctx, host, stats_port)
+        stats_server = start_stats_server(target_ctx, stats_host, stats_port)
 
     prev_sighup = None
     has_sighup = hasattr(signal, "SIGHUP") and threading.current_thread() is threading.main_thread()
     if has_sighup:
         sources = reload_sources or {}
 
-        def _sighup_handler(signum: int, frame: object) -> None:
-            del signum, frame
+        def _do_reload() -> None:
             reload_access_lists(
                 target_ctx,
                 block_host_spec=sources.get("block_host"),
                 allow_from_spec=sources.get("allow_from"),
                 raw_tunnel_host_spec=sources.get("raw_tunnel_host"),
-                pending_logs=server.pending_logs,
             )
+
+        server.on_reload = _do_reload
+
+        def _sighup_handler(signum: int, frame: object) -> None:
+            del signum, frame
+            server.request_reload()
 
         prev_sighup = signal.signal(signal.SIGHUP, _sighup_handler)
 
@@ -271,7 +315,7 @@ def run(
 
     logger.info(
         f"impersonate-proxy listening on {host}:{port} "
-        f"(impersonating {impersonate}, header_mode={header_mode}, "
+        f"(impersonating {impersonate}, header_mode={config.header_mode}, "
         f"strip_client_leak_headers={strip_client_leak_headers}, debug={debug}, "
         f"curl_cffi={curl_cffi_version})"
     )
@@ -297,7 +341,7 @@ def main() -> None:
         "--port",
         "-p",
         type=int,
-        default=int(os.environ.get("IMPERSONATE_PROXY_PORT", "8899")),
+        default=None,
         help="Port to listen on (default: 8899 or IMPERSONATE_PROXY_PORT)",
     )
     parser.add_argument(
@@ -318,7 +362,7 @@ def main() -> None:
         action="store_const",
         dest="header_mode",
         const="cffi-defaults",
-        default=os.environ.get("IMPERSONATE_PROXY_HEADER_MODE", "cffi-defaults").lower(),
+        default=os.environ.get("IMPERSONATE_PROXY_HEADER_MODE", "").strip().lower() or "cffi-defaults",
         help="Strip browser-shape headers (User-Agent, Sec-Ch-Ua-*, Accept-Encoding, "
         "Priority, TE, Upgrade-Insecure-Requests, Sec-Fetch-User) from the client and "
         "drop bot-tell headers (Cache-Control, DNT, Connection) so curl_cffi injects "
@@ -364,25 +408,25 @@ def main() -> None:
     parser.add_argument(
         "--session-pool-max",
         type=int,
-        default=int(os.environ.get("IMPERSONATE_PROXY_SESSION_POOL_MAX", "32")),
+        default=None,
         help="Maximum reusable curl_cffi sessions in pool (default: 32 or IMPERSONATE_PROXY_SESSION_POOL_MAX)",
     )
     parser.add_argument(
         "--connect-timeout",
         type=float,
-        default=float(os.environ.get("IMPERSONATE_PROXY_CONNECT_TIMEOUT", "10.0")),
+        default=None,
         help="Upstream TCP/TLS connect timeout in seconds (default: 10.0 or IMPERSONATE_PROXY_CONNECT_TIMEOUT)",
     )
     parser.add_argument(
         "--read-timeout",
         type=float,
-        default=float(os.environ.get("IMPERSONATE_PROXY_READ_TIMEOUT", "300.0")),
+        default=None,
         help="Upstream HTTP read timeout in seconds (default: 300.0 or IMPERSONATE_PROXY_READ_TIMEOUT)",
     )
     parser.add_argument(
         "--max-body-size",
         type=int,
-        default=int(os.environ.get("IMPERSONATE_PROXY_MAX_BODY_SIZE", str(512 * 1024 * 1024))),
+        default=None,
         help="Maximum client request body accepted per request, in bytes "
         "(default: 536870912 = 512 MiB or IMPERSONATE_PROXY_MAX_BODY_SIZE). "
         "Larger bodies are rejected with 413",
@@ -390,7 +434,7 @@ def main() -> None:
     parser.add_argument(
         "--tunnel-idle-timeout",
         type=float,
-        default=float(os.environ.get("IMPERSONATE_PROXY_TUNNEL_IDLE_TIMEOUT", "30.0")),
+        default=None,
         help="Idle seconds allowed on tunnel sockets before closing: the raw-tunnel "
         "select loop and the MITM keep-alive loop between requests "
         "(default: 30.0 or IMPERSONATE_PROXY_TUNNEL_IDLE_TIMEOUT)",
@@ -428,21 +472,26 @@ def main() -> None:
         "--allow-from",
         default=os.environ.get("IMPERSONATE_PROXY_ALLOW_FROM", ""),
         help="Comma-separated client allowlist: bare IPs (matched via the /24 or /64 "
-        "auto-netblock, e.g. 192.168.1.7) or explicit CIDRs (e.g. 10.0.0.0/8; supports "
-        "@/path/to/file and SIGHUP reload); other clients are refused with 403. "
-        "Or IMPERSONATE_PROXY_ALLOW_FROM",
+        "auto-netblock, e.g. 192.168.1.7; use /32 or /128 for a single host) or explicit "
+        "CIDRs (e.g. 10.0.0.0/8; supports @/path/to/file and SIGHUP reload); other clients "
+        "are refused with 403. Or IMPERSONATE_PROXY_ALLOW_FROM",
     )
-    stats_port_env = os.environ.get("IMPERSONATE_PROXY_STATS_PORT", "").strip()
     parser.add_argument(
         "--stats-port",
         type=int,
-        default=int(stats_port_env) if stats_port_env else None,
+        default=None,
         help="Serve Prometheus metrics at /metrics on this port (off by default, or IMPERSONATE_PROXY_STATS_PORT)",
+    )
+    parser.add_argument(
+        "--stats-host",
+        default=os.environ.get("IMPERSONATE_PROXY_STATS_HOST", "127.0.0.1").strip() or "127.0.0.1",
+        help="Host interface to bind the optional --stats-port metrics server to "
+        "(default: 127.0.0.1 loopback-only, or IMPERSONATE_PROXY_STATS_HOST)",
     )
     parser.add_argument(
         "--max-threads",
         type=int,
-        default=int(os.environ.get("IMPERSONATE_PROXY_MAX_THREADS", "0")),
+        default=None,
         help="Maximum concurrent handler threads; excess connections wait in the "
         "listen backlog (default: 0 = unlimited, or IMPERSONATE_PROXY_MAX_THREADS)",
     )
@@ -473,7 +522,17 @@ def main() -> None:
         help="Disable logging of request traffic or IMPERSONATE_PROXY_QUIET=true",
     )
     args = parser.parse_args()
-    header_mode = args.header_mode if args.header_mode in ("passthrough", "cffi-defaults") else "cffi-defaults"
+    port = _resolve_env_int(parser, args.port, "IMPERSONATE_PROXY_PORT", 8899)
+    session_pool_max = _resolve_env_int(parser, args.session_pool_max, "IMPERSONATE_PROXY_SESSION_POOL_MAX", 32)
+    connect_timeout = _resolve_env_float(parser, args.connect_timeout, "IMPERSONATE_PROXY_CONNECT_TIMEOUT", 10.0)
+    read_timeout = _resolve_env_float(parser, args.read_timeout, "IMPERSONATE_PROXY_READ_TIMEOUT", 300.0)
+    max_body_size = _resolve_env_int(parser, args.max_body_size, "IMPERSONATE_PROXY_MAX_BODY_SIZE", 512 * 1024 * 1024)
+    tunnel_idle_timeout = _resolve_env_float(
+        parser, args.tunnel_idle_timeout, "IMPERSONATE_PROXY_TUNNEL_IDLE_TIMEOUT", 30.0
+    )
+    stats_port = _resolve_env_optional_int(parser, args.stats_port, "IMPERSONATE_PROXY_STATS_PORT")
+    max_threads = _resolve_env_int(parser, args.max_threads, "IMPERSONATE_PROXY_MAX_THREADS", 0)
+    header_mode = args.header_mode
     error_message = _impersonate_error_message(args.impersonate)
     if error_message:
         parser.error(error_message)
@@ -497,7 +556,7 @@ def main() -> None:
     try:
         run(
             host=args.host,
-            port=args.port,
+            port=port,
             impersonate=args.impersonate,
             ca_dir=args.ca_dir,
             header_mode=header_mode,
@@ -505,12 +564,12 @@ def main() -> None:
             debug=args.debug,
             quiet=args.quiet,
             upstream_proxy=args.upstream_proxy,
-            session_pool_max=args.session_pool_max,
-            connect_timeout=args.connect_timeout,
-            read_timeout=args.read_timeout,
+            session_pool_max=session_pool_max,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
             fingerprint_real=args.fingerprint_real,
-            max_body_size=args.max_body_size,
-            tunnel_idle_timeout=args.tunnel_idle_timeout,
+            max_body_size=max_body_size,
+            tunnel_idle_timeout=tunnel_idle_timeout,
             block_hosts=block_hosts,
             raw_tunnel_hosts=raw_tunnel_hosts,
             block_private_ips=args.block_private_ips,
@@ -518,8 +577,9 @@ def main() -> None:
             log_format=args.log_format,
             proxy_auth=args.proxy_auth,
             allow_from=allow_from,
-            stats_port=args.stats_port,
-            max_threads=args.max_threads,
+            stats_port=stats_port,
+            stats_host=args.stats_host,
+            max_threads=max_threads,
             reload_sources=reload_sources,
         )
     except cert_manager.CAInitError:

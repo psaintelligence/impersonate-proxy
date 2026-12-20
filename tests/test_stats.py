@@ -121,6 +121,20 @@ class TestMetricsEndpoint:
             stats_server.shutdown()
             stats_server.server_close()
 
+    def test_metrics_server_sets_connection_close_and_thread_cap(self):
+        ctx = ProxyContext(ProxyConfig())
+        port = _get_free_port()
+        stats_server = start_stats_server(ctx, "127.0.0.1", port, max_threads=4)
+        _wait_ready(port)
+        try:
+            assert stats_server._thread_slots is not None  # type: ignore[attr-defined]
+            resp = requests.get(f"http://127.0.0.1:{port}/metrics", timeout=5)
+            assert resp.status_code == 200
+            assert resp.headers.get("Connection", "").lower() == "close"
+        finally:
+            stats_server.shutdown()
+            stats_server.server_close()
+
     def test_end_to_end_plain_http_counting(self):
         ctx = ProxyContext(ProxyConfig())
         server, proxy_url = _start_proxy(ctx)

@@ -31,6 +31,7 @@ _DEFAULT_RUN_CALL: dict[str, object] = {
     "proxy_auth": None,
     "allow_from": (),
     "stats_port": None,
+    "stats_host": "127.0.0.1",
     "max_threads": 0,
     "reload_sources": None,
 }
@@ -88,6 +89,7 @@ def test_config_env_vars():
             proxy_auth=None,
             allow_from=(),
             stats_port=None,
+            stats_host="127.0.0.1",
             max_threads=0,
             reload_sources=None,
         )
@@ -139,6 +141,7 @@ def test_config_cli_args():
             proxy_auth=None,
             allow_from=(),
             stats_port=None,
+            stats_host="127.0.0.1",
             max_threads=0,
             reload_sources=None,
         )
@@ -199,6 +202,7 @@ def test_config_cli_overrides_env():
             proxy_auth=None,
             allow_from=(),
             stats_port=None,
+            stats_host="127.0.0.1",
             max_threads=0,
             reload_sources=None,
         )
@@ -210,14 +214,14 @@ def test_config_cli_overrides_env():
         ("passthrough", "passthrough"),
         ("cffi-defaults", "cffi-defaults"),
         ("", "cffi-defaults"),
-        ("invalid", "cffi-defaults"),
+        ("invalid", "invalid"),
         ("PASSTHROUGH", "passthrough"),
         ("CFFI-DEFAULTS", "cffi-defaults"),
         ("Cffi-Defaults", "cffi-defaults"),
     ],
 )
 def test_config_header_mode_env_variants(env_val, expected_mode):
-    """Test IMPERSONATE_PROXY_HEADER_MODE parsing and fallback to cffi-defaults."""
+    """Test IMPERSONATE_PROXY_HEADER_MODE parsing (invalid values pass through to ProxyConfig for warning)."""
     env = {"IMPERSONATE_PROXY_HEADER_MODE": env_val} if env_val else {}
     with (
         patch("sys.argv", ["impersonate-proxy"]),
@@ -227,6 +231,52 @@ def test_config_header_mode_env_variants(env_val, expected_mode):
         impersonate_proxy.main()
         mock_run.assert_called_once()
         assert mock_run.call_args[1]["header_mode"] == expected_mode
+
+
+def test_invalid_header_mode_env_logs_warning_and_falls_back(caplog):
+    """An invalid IMPERSONATE_PROXY_HEADER_MODE must log a warning via ProxyConfig.__post_init__ and fall back."""
+    import logging
+
+    from impersonate_proxy.context import ProxyContext
+
+    ctx = ProxyContext()
+    with (
+        caplog.at_level(logging.WARNING, logger="impersonate-proxy"),
+        patch("socketserver.BaseServer.serve_forever", side_effect=KeyboardInterrupt),
+        patch("impersonate_proxy.cert_manager.init_ca"),
+    ):
+        impersonate_proxy.run(port=0, header_mode="bogus-mode", ctx=ctx)
+    assert ctx.config.header_mode == "cffi-defaults"
+    assert any("Unknown header_mode='bogus-mode'" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "env_var,bad_value",
+    [
+        ("IMPERSONATE_PROXY_PORT", "notaport"),
+        ("IMPERSONATE_PROXY_PORT", ""),
+        ("IMPERSONATE_PROXY_SESSION_POOL_MAX", "abc"),
+        ("IMPERSONATE_PROXY_SESSION_POOL_MAX", ""),
+        ("IMPERSONATE_PROXY_CONNECT_TIMEOUT", "fast"),
+        ("IMPERSONATE_PROXY_CONNECT_TIMEOUT", ""),
+        ("IMPERSONATE_PROXY_READ_TIMEOUT", "slow"),
+        ("IMPERSONATE_PROXY_MAX_BODY_SIZE", "huge"),
+        ("IMPERSONATE_PROXY_TUNNEL_IDLE_TIMEOUT", "forever"),
+        ("IMPERSONATE_PROXY_STATS_PORT", "metrics"),
+        ("IMPERSONATE_PROXY_MAX_THREADS", "many"),
+        ("IMPERSONATE_PROXY_MAX_THREADS", ""),
+    ],
+)
+def test_invalid_numeric_env_vars_exit_via_parser_error(env_var, bad_value, capsys):
+    """Invalid or empty numeric env vars must fail cleanly with exit 2 via parser.error(), not raw ValueError."""
+    with (
+        patch("sys.argv", ["impersonate-proxy"]),
+        patch.dict(os.environ, {env_var: bad_value}, clear=True),
+        pytest.raises(SystemExit) as exc,
+    ):
+        impersonate_proxy.main()
+    assert exc.value.code == 2
+    assert env_var in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -519,6 +569,24 @@ def test_config_access_control_and_stats_flags():
         impersonate_proxy.main()
         mock_run.assert_called_once()
         assert mock_run.call_args[1]["stats_port"] is None
+        assert mock_run.call_args[1]["stats_host"] == "127.0.0.1"
+
+    # --stats-host and IMPERSONATE_PROXY_STATS_HOST override the loopback default.
+    with (
+        patch("sys.argv", ["impersonate-proxy", "--stats-port", "9100", "--stats-host", "0.0.0.0"]),
+        patch.dict(os.environ, {}, clear=True),
+        patch("impersonate_proxy.main.run") as mock_run,
+    ):
+        impersonate_proxy.main()
+        assert mock_run.call_args[1]["stats_host"] == "0.0.0.0"
+
+    with (
+        patch("sys.argv", ["impersonate-proxy"]),
+        patch.dict(os.environ, {"IMPERSONATE_PROXY_STATS_HOST": "::1"}, clear=True),
+        patch("impersonate_proxy.main.run") as mock_run,
+    ):
+        impersonate_proxy.main()
+        assert mock_run.call_args[1]["stats_host"] == "::1"
 
 
 def test_config_max_threads():
@@ -692,6 +760,9 @@ def test_run_registers_and_handles_sighup_reload(tmp_path):
         assert ctx.config.block_hosts == ("first.example",)
         block_file.write_text("second.example\n", encoding="utf-8")
         os.kill(os.getpid(), signal.SIGHUP)
+        # SIGHUP handler must only set the reload flag (no blocking file I/O in signal context).
+        assert ctx.config.block_hosts == ("first.example",)
+        self.service_actions()
         assert ctx.config.block_hosts == ("second.example",)
         raise KeyboardInterrupt
 

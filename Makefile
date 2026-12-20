@@ -128,11 +128,11 @@ docs-sync:
 
 # Build documentation site
 docs-build:
-	cd docs && $(DOCS_UV) run mkdocs build --strict
+	cd docs && $(DOCS_UV) run zensical build --clean --strict
 
 # Serve documentation locally
 docs-serve:
-	cd docs && $(DOCS_UV) run mkdocs serve
+	cd docs && $(DOCS_UV) run zensical serve
 
 
 # =============================================================================

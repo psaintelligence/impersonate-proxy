@@ -110,6 +110,13 @@ class MockUpstreamHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_HEAD(self):
+        if self.path == "/head-gzip":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", "99")
+            self.end_headers()
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", "42")
@@ -658,6 +665,110 @@ class TestHealthcheck:
             assert len(conn_headers) == 1
             assert any("[redacted]" in rec.message for rec in caplog.records)
             assert not any("to 127.0.0.1" in rec.message for rec in caplog.records)
+        finally:
+            server.shutdown()
+            ctx.clear_session_pool()
+
+    def test_plain_http_closes_connection_immediately_without_linger(self, upstream_server):
+        """Plain-HTTP happy path emits Connection: close AND sets close_connection=True (no 30s linger)."""
+        ctx = ProxyContext(ProxyConfig(tunnel_idle_timeout=30.0))
+        server, proxy_url = _start_proxy_with_ctx(ctx)
+        port = int(proxy_url.rsplit(":", 1)[1])
+        try:
+            started = time.monotonic()
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.sendall(f"GET {upstream_server}/hello HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+                chunks: list[bytes] = []
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            elapsed = time.monotonic() - started
+            raw = b"".join(chunks)
+            assert b"HTTP/1.1 200 " in raw
+            assert b"GET /hello" in raw
+            assert elapsed < 3.0, f"Plain-HTTP socket lingered for {elapsed:.2f}s instead of closing immediately"
+        finally:
+            server.shutdown()
+            ctx.clear_session_pool()
+
+    def test_plain_http_uppercase_scheme_and_connection_hop_by_hop_and_head_gzip(self, upstream_server):
+        """Plain-HTTP normalizes uppercase HTTP:// scheme, strips Connection-nominated headers,
+        omits compressed Content-Length on HEAD, and handles Expect: 100-continue."""
+        from unittest.mock import patch
+
+        ctx = ProxyContext(ProxyConfig(max_body_size=16))
+        server, proxy_url = _start_proxy_with_ctx(ctx)
+        port = int(proxy_url.rsplit(":", 1)[1])
+        try:
+            # 1. Uppercase HTTP:// scheme accepted and normalized.
+            upper_url = "HTTP://" + upstream_server.split("://", 1)[1] + "/upper"
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.sendall(f"GET {upper_url} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+                raw = b""
+                while chunk := s.recv(4096):
+                    raw += chunk
+            assert raw.startswith(b"HTTP/1.1 200 ")
+            assert b"GET /upper" in raw
+
+            # 2. Compressed HEAD omits mismatched Content-Length when Content-Encoding is stripped.
+            r_head = requests.head(f"{upstream_server}/head-gzip", proxies={"http": proxy_url}, timeout=5)
+            assert r_head.status_code == 200
+            assert "content-encoding" not in {k.lower() for k in r_head.headers}
+            assert "content-length" not in {k.lower() for k in r_head.headers}
+
+            # 3. Expect: 100-continue emits 100 Continue before body read.
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.sendall(
+                    f"POST {upstream_server}/submit HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1\r\n"
+                    f"Expect: 100-continue\r\n"
+                    f"Content-Length: 5\r\n\r\n".encode()
+                )
+                interim = s.recv(4096)
+                assert interim == b"HTTP/1.1 100 Continue\r\n\r\n"
+                s.sendall(b"world")
+                raw_post = b""
+                while chunk := s.recv(4096):
+                    raw_post += chunk
+            assert raw_post.startswith(b"HTTP/1.1 200 ")
+            assert b"POST /submit body=world" in raw_post
+
+            # 3b. Oversized plain-HTTP POST with Expect: 100-continue gets 413 without 100 Continue.
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.sendall(
+                    f"POST {upstream_server}/submit HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1\r\n"
+                    f"Expect: 100-continue\r\n"
+                    f"Content-Length: 999\r\n\r\n".encode()
+                )
+                raw_413 = s.recv(4096)
+            assert not raw_413.startswith(b"HTTP/1.1 100")
+            assert b"413" in raw_413.split(b"\r\n", 1)[0]
+
+            # 4. Connection-nominated hop-by-hop headers are stripped before forwarding.
+            seen_headers: list[dict[str, str]] = []
+            from tests.helpers import FakeResponse
+
+            def capture_do_request(c, method, url, headers, body, allow_redirects=False):
+                seen_headers.append(dict(headers))
+                return FakeResponse()
+
+            with (
+                patch("impersonate_proxy.server.do_request", capture_do_request),
+                socket.create_connection(("127.0.0.1", port), timeout=5) as s,
+            ):
+                s.sendall(
+                    b"GET http://example.test/x HTTP/1.1\r\n"
+                    b"Host: example.test\r\n"
+                    b"Connection: close, X-Custom-Hop\r\n"
+                    b"X-Custom-Hop: drop\r\n"
+                    b"X-Keep: ok\r\n\r\n"
+                )
+                while s.recv(4096):
+                    pass
+            assert seen_headers == [{"X-Keep": "ok"}]
         finally:
             server.shutdown()
             ctx.clear_session_pool()

@@ -59,6 +59,12 @@ class TestProxyAuthPlainHTTP:
         status, _ = _raw_request(proxy_url, b"GET http://allowed.test/x HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
         assert status == 407
 
+    def test_missing_credentials_407_before_url_syntax_error(self, auth_server):
+        """Unauthenticated plain-HTTP requests with bad URLs must get 407, not 400 (consistent with CONNECT)."""
+        _, proxy_url = auth_server
+        status, _ = _raw_request(proxy_url, b"GET /relative-bad-url HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
+        assert status == 407
+
     def test_wrong_credentials_407(self, auth_server):
         _, proxy_url = auth_server
         status, _ = _raw_request(
@@ -90,9 +96,19 @@ class TestProxyAuthConnect:
             server.shutdown()
             ctx.clear_session_pool()
 
-    def test_correct_credentials_get_200(self):
+    def test_missing_credentials_407_before_bad_connect_authority(self):
         ctx = ProxyContext(ProxyConfig(proxy_auth="user:secret"))
-        init_ca(ctx, None)
+        server, proxy_url = _start_server(ctx)
+        try:
+            status, _ = _raw_request(proxy_url, b"CONNECT not-a-valid-authority HTTP/1.1\r\nHost: bad\r\n\r\n")
+            assert status == 407
+        finally:
+            server.shutdown()
+            ctx.clear_session_pool()
+
+    def test_correct_credentials_get_200(self, tmp_path):
+        ctx = ProxyContext(ProxyConfig(proxy_auth="user:secret", ca_dir=str(tmp_path)))
+        init_ca(ctx, str(tmp_path))
         server, proxy_url = _start_server(ctx)
         try:
             with patch("impersonate_proxy.server.do_request", lambda *a, **k: _FakeResponse()):
@@ -221,3 +237,106 @@ class TestBlockPrivateIPs:
         finally:
             server.shutdown()
             ctx.clear_session_pool()
+
+    def test_resolve_and_validate_pins_ip_and_rejects_mixed_results(self):
+        """Mixed public+private DNS answers must be rejected; public answers return pinned IPs."""
+        from impersonate_proxy.server import resolve_and_validate_target
+
+        ctx = ProxyContext(ProxyConfig(block_private_ips=True))
+        mixed = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0)),
+        ]
+        with patch("socket.getaddrinfo", return_value=mixed):
+            assert resolve_and_validate_target(ctx, "rebind.example") is None
+
+        public_multi = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:2800:220:1:248:1893:25c8:1946", 0, 0, 0)),
+        ]
+        with patch("socket.getaddrinfo", return_value=public_multi):
+            ips = resolve_and_validate_target(ctx, "example.com")
+            assert ips == ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]
+
+    def test_block_private_ips_pins_curl_opt_resolve_and_restores_session(self):
+        """do_request with resolve_ips must set CurlOpt.RESOLVE during the call and restore afterwards."""
+        from unittest.mock import MagicMock
+
+        from curl_cffi import CurlOpt
+
+        from impersonate_proxy.session_pool import _build_resolve_entries, do_request
+
+        assert _build_resolve_entries("https://example.com/p", ["93.184.216.34"]) == [
+            "-example.com:443",
+            "+example.com:443:93.184.216.34",
+        ]
+        assert _build_resolve_entries("http://example.com:8080/p", ["93.184.216.34", "2606:4700::1"]) == [
+            "-example.com:8080",
+            "+example.com:8080:93.184.216.34,[2606:4700::1]",
+        ]
+        # IP literals need no CURLOPT_RESOLVE override.
+        assert _build_resolve_entries("https://93.184.216.34/p", ["93.184.216.34"]) is None
+
+        ctx = ProxyContext(ProxyConfig(block_private_ips=True))
+        mock_sess = MagicMock()
+        mock_sess.curl_options = {}
+        seen_resolve: list[object] = []
+
+        def fake_request(**kwargs):
+            seen_resolve.append(dict(mock_sess.curl_options))
+            return _FakeResponse()
+
+        mock_sess.request.side_effect = fake_request
+        with patch("impersonate_proxy.session_pool.get_session", return_value=mock_sess):
+            resp = do_request(ctx, "GET", "https://example.com/a", {}, None, resolve_ips=["93.184.216.34"])
+            assert resp is not None
+        assert seen_resolve == [{CurlOpt.RESOLVE: ["-example.com:443", "+example.com:443:93.184.216.34"]}]
+        # Session curl_options must be restored after the call so pooled sessions stay clean.
+        assert mock_sess.curl_options == {}
+
+    def test_block_private_ips_raw_tunnel_connects_directly_to_pinned_ip(self):
+        """Raw tunnel with --block-private-ips must connect to the validated IP, not re-resolve host."""
+        from unittest.mock import MagicMock
+
+        ctx = ProxyContext(ProxyConfig(block_private_ips=True, raw_tunnel_hosts=("pinned.example",)))
+        server, proxy_url = _start_server(ctx)
+        public_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+        fake_upstream = MagicMock(spec=socket.socket)
+        connect_targets: list[tuple[str, int]] = []
+
+        real_create_connection = socket.create_connection
+        real_getaddrinfo = socket.getaddrinfo
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            if host == "127.0.0.1":
+                return real_getaddrinfo(host, port, *args, **kwargs)
+            return public_addrinfo
+
+        def fake_create_connection(addr, timeout=None):
+            if addr[0] == "127.0.0.1":
+                return real_create_connection(addr, timeout=timeout)
+            connect_targets.append(addr)
+            return fake_upstream
+
+        try:
+            with (
+                patch("socket.getaddrinfo", side_effect=fake_getaddrinfo),
+                patch("socket.create_connection", side_effect=fake_create_connection),
+                patch("impersonate_proxy.server.raw_tunnel"),
+            ):
+                status, _ = _raw_request(
+                    proxy_url, b"CONNECT pinned.example:443 HTTP/1.1\r\nHost: pinned.example\r\n\r\n"
+                )
+            assert status == 200
+            assert connect_targets == [("93.184.216.34", 443)]
+        finally:
+            server.shutdown()
+            ctx.clear_session_pool()
+
+    def test_block_private_ips_with_custom_dns_logs_warning(self, caplog):
+        """Combining --block-private-ips with --dns / DoH must emit a clear warning."""
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="impersonate-proxy"):
+            ProxyConfig(block_private_ips=True, dns="https://1.1.1.1/dns-query")
+        assert any("block-private-ips" in rec.message and "--dns" in rec.message for rec in caplog.records)

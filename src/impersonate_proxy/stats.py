@@ -12,7 +12,7 @@ from collections import Counter
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from impersonate_proxy.context import ProxyContext
@@ -169,7 +169,16 @@ def render_metrics(snapshot: MetricsSnapshot) -> str:
 class _ThreadingMetricsServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
-    def __init__(self, server_address: tuple[str, int], RequestHandlerClass: type[BaseHTTPRequestHandler]):
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[BaseHTTPRequestHandler],
+        *,
+        max_threads: int = 16,
+    ):
+        self._thread_slots: threading.BoundedSemaphore | None = (
+            threading.BoundedSemaphore(max_threads) if max_threads > 0 else None
+        )
         try:
             if ipaddress.ip_address(server_address[0].strip("[]")).version == 6:
                 self.address_family = socket.AF_INET6
@@ -177,9 +186,27 @@ class _ThreadingMetricsServer(ThreadingMixIn, HTTPServer):
             pass
         super().__init__(server_address, RequestHandlerClass)
 
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if self._thread_slots is None:
+            super().process_request(request, client_address)
+            return
+        self._thread_slots.acquire()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._thread_slots.release()
+            raise
 
-def start_stats_server(ctx: "ProxyContext", host: str, port: int) -> HTTPServer:
-    """Start a tiny HTTP server exposing Prometheus metrics at /metrics."""
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            if self._thread_slots is not None:
+                self._thread_slots.release()
+
+
+def start_stats_server(ctx: "ProxyContext", host: str, port: int, *, max_threads: int = 16) -> HTTPServer:
+    """Start a bounded HTTP server exposing Prometheus metrics at /metrics."""
     logger.info(f"Stats endpoint serving Prometheus metrics on {host}:{port}/metrics")
 
     class MetricsHandler(BaseHTTPRequestHandler):
@@ -193,6 +220,7 @@ def start_stats_server(ctx: "ProxyContext", host: str, port: int) -> HTTPServer:
         def do_GET(self) -> None:
             if self.path != "/metrics":
                 self.send_error(404, "Not Found")
+                self.close_connection = True
                 return
             with ctx.host_cert_lock:
                 cert_cache_size = len(ctx.host_cert_cache)
@@ -200,10 +228,12 @@ def start_stats_server(ctx: "ProxyContext", host: str, port: int) -> HTTPServer:
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
+            self.close_connection = True
 
-    server = _ThreadingMetricsServer((host, port), MetricsHandler)
+    server = _ThreadingMetricsServer((host, port), MetricsHandler, max_threads=max_threads)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server

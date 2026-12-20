@@ -7,13 +7,14 @@ import http.client
 import io
 import ipaddress
 import logging
+import re
 import select
 import socket
 import ssl
 import threading
 import time
 import urllib.parse
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from typing import IO, TYPE_CHECKING, Any
@@ -35,6 +36,8 @@ MAX_TUNNEL_REQUESTS: int = 1000
 _MAX_HEADER_LINE_LENGTH: int = 8192
 _MAX_HEADERS: int = 128
 _MAX_TRAILERS: int = 64
+_HOSTNAME_LABEL_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_FORBIDDEN_CONNECT_HOST_CHARS: frozenset[str] = frozenset(" \t\r\n@/?#\\[]%;,")
 # Hop-by-hop headers are consumed by the connection itself and must never be
 # forwarded upstream (shared by the MITM and plain-HTTP paths).
 _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
@@ -87,6 +90,44 @@ def is_host_raw_tunnel(ctx: ProxyContext, host: str) -> bool:
     return _host_matches_list(host, ctx.config.raw_tunnel_hosts)
 
 
+def _is_valid_connect_host(host: str, *, bracketed: bool) -> bool:
+    """Strictly validate a CONNECT authority host (RFC 9110 §9.3.6).
+
+    Rejects userinfo (``@``), path/query/fragment delimiters (``/``, ``?``, ``#``),
+    whitespace, control characters, IPv6 zone IDs, malformed IP literals, and
+    shorthand/octal/decimal numeric hostnames so crafted authorities such as
+    ``x@internal.corp`` can never bypass ``--block-host``, ``--raw-tunnel-host``,
+    or ``--block-private-ips``.
+    """
+    if not host or len(host) > 253:
+        return False
+    for ch in host:
+        code = ord(ch)
+        if code < 0x20 or code >= 0x7F or ch in _FORBIDDEN_CONNECT_HOST_CHARS:
+            return False
+    if bracketed:
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return isinstance(addr, ipaddress.IPv6Address)
+    if ":" in host:
+        return False
+    try:
+        ipaddress.IPv4Address(host)
+        return True
+    except ValueError:
+        pass
+    fqdn = host[:-1] if host.endswith(".") else host
+    if not fqdn or fqdn.endswith(".") or len(fqdn) > 253:
+        return False
+    labels = fqdn.split(".")
+    if any(not _HOSTNAME_LABEL_RE.match(label) for label in labels):
+        return False
+    # Reject all-numeric final labels (blocks shorthand/decimal/octal IPv4 forms like 127.1 or 2130706433).
+    return not labels[-1].isdigit()
+
+
 def _is_private_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Return True when addr is non-global (loopback, RFC1918, link-local, CGNAT, ULA, multicast)."""
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
@@ -94,15 +135,22 @@ def _is_private_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return (not addr.is_global) or addr.is_multicast
 
 
-def is_target_private(ctx: ProxyContext, host: str) -> bool:
-    """Return True when ``--block-private-ips`` is active and host is/resolves to a private IP."""
-    if not ctx.config.block_private_ips:
-        return False
+def resolve_and_validate_target(ctx: ProxyContext, host: str) -> list[str] | None:
+    """Resolve ``host`` once and verify every returned IP is globally routable.
+
+    Returns the deduplicated list of validated public IP strings on success, or
+    ``None`` when any address is private/non-global or resolution fails
+    (fail-closed). Callers must pin the returned IPs on the outgoing connection
+    (``CURLOPT_RESOLVE`` or direct socket connect) to prevent DNS rebinding
+    TOCTOU and custom ``--dns`` / DoH split-horizon bypasses.
+    """
+    del ctx
     clean = host.strip("[]").rstrip(".")
     if not clean:
-        return True
+        return None
     try:
-        return _is_private_ip(ipaddress.ip_address(clean))
+        addr = ipaddress.ip_address(clean)
+        return None if _is_private_ip(addr) else [str(addr)]
     except ValueError:
         pass
     try:
@@ -110,15 +158,29 @@ def is_target_private(ctx: ProxyContext, host: str) -> bool:
     except OSError:
         # Fail closed when --block-private-ips is enabled and DNS resolution fails
         # (prevents split-horizon / custom --dns bypasses when the OS resolver fails).
-        return True
+        return None
+    validated: list[str] = []
+    seen: set[str] = set()
     for info in infos:
         sockaddr = info[4]
         try:
-            if _is_private_ip(ipaddress.ip_address(sockaddr[0])):
-                return True
+            addr = ipaddress.ip_address(sockaddr[0])
         except ValueError:
             continue
-    return False
+        if _is_private_ip(addr):
+            return None
+        ip_str = str(addr)
+        if ip_str not in seen:
+            seen.add(ip_str)
+            validated.append(ip_str)
+    return validated or None
+
+
+def is_target_private(ctx: ProxyContext, host: str) -> bool:
+    """Return True when ``--block-private-ips`` is active and host is/resolves to a private IP."""
+    if not ctx.config.block_private_ips:
+        return False
+    return resolve_and_validate_target(ctx, host) is None
 
 
 def is_client_allowed(ctx: ProxyContext, client_ip: str) -> bool:
@@ -202,18 +264,83 @@ def _collect_headers(pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
     return out
 
 
+def _strip_hop_by_hop_headers(headers: Mapping[str, str], *, strip_expect_100: bool = False) -> dict[str, str]:
+    """Strip static hop-by-hop headers plus any header names listed in ``Connection`` (RFC 9110 §7.6.1)."""
+    drop = set(_HOP_BY_HOP_HEADERS)
+    conn_val = _get_header_ci(headers, "connection")
+    if conn_val:
+        for tok in conn_val.split(","):
+            name = tok.strip().lower()
+            if name:
+                drop.add(name)
+    out: dict[str, str] = {}
+    for k, v in headers.items():
+        kl = k.lower()
+        if kl in drop:
+            continue
+        if strip_expect_100 and kl == "expect" and v.strip().lower() == "100-continue":
+            continue
+        out[k] = v
+    return out
+
+
+def _response_skip_headers(raw_resp_headers: list[tuple[str, str | None]]) -> set[str]:
+    """Return lowercase header names to skip when forwarding an upstream response."""
+    skip = set(_SKIP_RESPONSE_HEADERS)
+    for k, v in raw_resp_headers:
+        if k.lower() == "connection" and v:
+            for tok in v.split(","):
+                name = tok.strip().lower()
+                if name:
+                    skip.add(name)
+    return skip
+
+
+def _sanitize_response_header(key: str, val: str | None) -> tuple[str, str] | None:
+    """Validate an upstream response header key/value against CRLF/control-char injection.
+
+    Returns ``(key, value)`` when safe to write on an HTTP/1.1 wire stream, or
+    ``None`` if the header name or value contains CR/LF/NUL or invalid token
+    characters (preventing HTTP response splitting on persistent tunnels).
+    """
+    if not key or ":" in key or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in key):
+        logger.warning("Dropping malformed upstream response header name")
+        return None
+    v = val or ""
+    if "\r" in v or "\n" in v or "\x00" in v:
+        logger.warning("Dropping upstream response header %r containing CR/LF/NUL", key)
+        return None
+    return key, v
+
+
+def _expects_100_continue(headers: Mapping[str, str], version: str) -> bool:
+    """Return True when an HTTP/1.1+ client sent ``Expect: 100-continue``."""
+    if version.upper() < "HTTP/1.1":
+        return False
+    expect = _get_header_ci(headers, "expect")
+    return bool(expect and "100-continue" in expect.lower())
+
+
 def _is_bodyless_response(method: str, status_code: int) -> bool:
     """Return True when RFC 9112 forbids a message body on this response."""
     return method.upper() == "HEAD" or (100 <= status_code < 200) or status_code in (204, 304)
 
 
-def _read_request_body(rfile: IO[bytes] | io.BufferedIOBase, headers: Mapping[str, str], max_size: int) -> bytes | None:
+def _read_request_body(
+    rfile: IO[bytes] | io.BufferedIOBase,
+    headers: Mapping[str, str],
+    max_size: int,
+    *,
+    on_continue: Callable[[], None] | None = None,
+) -> bytes | None:
     """Read a client request body honoring ``max_size`` (chunked or Content-Length).
 
     Rejects simultaneous ``Transfer-Encoding`` and ``Content-Length`` with
     ``ValueError`` (RFC 9112 §6.3 anti-smuggling), invalid/negative
     ``Content-Length`` with ``ValueError``, and bodies above ``max_size`` with
-    ``_BodyTooLargeError``.
+    ``_BodyTooLargeError``. When ``on_continue`` is provided and framing checks
+    pass for a request with a body, ``on_continue`` is invoked immediately
+    before reading from ``rfile`` (used to emit ``100 Continue``).
     """
     te = _get_header_ci(headers, "transfer-encoding")
     cl = _get_header_ci(headers, "content-length")
@@ -222,6 +349,8 @@ def _read_request_body(rfile: IO[bytes] | io.BufferedIOBase, headers: Mapping[st
     if te:
         if "chunked" not in te.lower():
             raise ValueError(f"unsupported Transfer-Encoding: {te[:64]}")
+        if on_continue is not None:
+            on_continue()
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -265,6 +394,8 @@ def _read_request_body(rfile: IO[bytes] | io.BufferedIOBase, headers: Mapping[st
     length = int(cl_stripped)
     if length > max_size:
         raise _BodyTooLargeError
+    if length > 0 and on_continue is not None:
+        on_continue()
     body = rfile.read(length)
     if len(body) < length:
         raise ConnectionError("client closed during body read")
@@ -333,15 +464,33 @@ def get_client_netblock(ip_str: str) -> str:
         return ip_str
 
 
-def _open_raw_tunnel_upstream(ctx: ProxyContext, host: str, port: int) -> socket.socket:
+def _open_raw_tunnel_upstream(
+    ctx: ProxyContext,
+    host: str,
+    port: int,
+    *,
+    resolved_ips: list[str] | None = None,
+) -> socket.socket:
     """Open the upstream TCP socket for a raw tunnel, honoring ``upstream_proxy``.
 
     When ``upstream_proxy`` is configured, tunnels via HTTP ``CONNECT`` through
     that proxy (``http://`` or ``https://``). Unsupported schemes (e.g. SOCKS)
     raise ``ValueError`` rather than falling back to a direct connection.
+    When ``resolved_ips`` is supplied (e.g. from ``--block-private-ips``),
+    direct connections connect to a validated IP directly rather than
+    re-resolving ``host`` (preventing DNS rebinding TOCTOU).
     """
     upstream_proxy = ctx.config.upstream_proxy
     if not upstream_proxy:
+        if resolved_ips:
+            last_err: OSError | None = None
+            for ip in resolved_ips:
+                try:
+                    return socket.create_connection((ip, port), timeout=ctx.config.connect_timeout)
+                except OSError as e:
+                    last_err = e
+            assert last_err is not None
+            raise last_err
         return socket.create_connection((host, port), timeout=ctx.config.connect_timeout)
 
     parsed = urllib.parse.urlparse(upstream_proxy)
@@ -400,7 +549,9 @@ def raw_tunnel(
         try:
             upstream = _open_raw_tunnel_upstream(ctx, host, port)
         except Exception as e:
-            logger.error(f"Raw tunnel connect failed for {ctx.show_identifying(f'{host}:{port}')}: {e}")
+            logger.error(
+                f"Raw tunnel connect failed for {ctx.show_identifying(f'{host}:{port}')}: {ctx.format_error(e)}"
+            )
             return
     ctx.stats.record_request("raw_tunnel")
     try:
@@ -441,6 +592,10 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         pass
 
+    def handle_expect_100(self) -> bool:
+        """Defer ``100 Continue`` to ``_proxy()`` so auth, allowlist, and body-size checks run first."""
+        return True
+
     def _reject_client(self, code: int, reason: str) -> None:
         """Send an error response to the client, close the connection, and record it."""
         if code == 407:
@@ -454,8 +609,20 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
         self.ctx.stats.record_status(code)
 
     def do_CONNECT(self) -> None:
+        client_ip = self.client_address[0]
+
+        if not is_client_allowed(self.ctx, client_ip):
+            logger.warning(f"CONNECT from disallowed client: {get_client_netblock(client_ip)}")
+            self._reject_client(403, "Forbidden client")
+            return
+        if not proxy_auth_ok(self.ctx, self.headers.get("Proxy-Authorization")):
+            logger.warning(f"CONNECT with missing/invalid proxy auth from {get_client_netblock(client_ip)}")
+            self._reject_client(407, "Proxy Authentication Required")
+            return
+
         raw_target = self.path
-        if raw_target.startswith("["):
+        bracketed = raw_target.startswith("[")
+        if bracketed:
             host_part, sep, rest = raw_target[1:].partition("]")
             if not sep or not host_part or (rest and not rest.startswith(":")):
                 logger.warning(f"CONNECT bad host:port: {self.ctx.show_identifying(raw_target[:120])}")
@@ -469,6 +636,10 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
                 logger.warning(f"CONNECT bad host:port: {self.ctx.show_identifying(raw_target[:120])}")
                 self._reject_client(400, "Bad host:port")
                 return
+        if not _is_valid_connect_host(host, bracketed=bracketed):
+            logger.warning(f"CONNECT invalid authority host: {self.ctx.show_identifying(raw_target[:120])}")
+            self._reject_client(400, "Bad host:port")
+            return
         try:
             port = int(port_str) if port_str else 443
         except ValueError:
@@ -480,24 +651,17 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
             self._reject_client(400, "Bad host:port")
             return
 
-        client_ip = self.client_address[0]
-
-        if not is_client_allowed(self.ctx, client_ip):
-            logger.warning(f"CONNECT from disallowed client: {get_client_netblock(client_ip)}")
-            self._reject_client(403, "Forbidden client")
-            return
-        if not proxy_auth_ok(self.ctx, self.headers.get("Proxy-Authorization")):
-            logger.warning(f"CONNECT with missing/invalid proxy auth from {get_client_netblock(client_ip)}")
-            self._reject_client(407, "Proxy Authentication Required")
-            return
         if is_host_blocked(self.ctx, host):
             logger.warning(f"CONNECT to blocked host: {self.ctx.show_identifying(host)}")
             self._reject_client(403, "Forbidden host")
             return
-        if is_target_private(self.ctx, host):
-            logger.warning(f"CONNECT to private target blocked: {self.ctx.show_identifying(host)}")
-            self._reject_client(403, "Forbidden private target")
-            return
+        resolved_ips: list[str] | None = None
+        if self.ctx.config.block_private_ips:
+            resolved_ips = resolve_and_validate_target(self.ctx, host)
+            if resolved_ips is None:
+                logger.warning(f"CONNECT to private target blocked: {self.ctx.show_identifying(host)}")
+                self._reject_client(403, "Forbidden private target")
+                return
 
         netblock = get_client_netblock(client_ip)
         if not self.ctx.config.quiet:
@@ -507,9 +671,11 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
             if not self.ctx.config.quiet:
                 logger.info(f"CONNECT {self.ctx.show_identifying(f'{host}:{port}')} (raw tunnel, raw-tunnel-host)")
             try:
-                upstream = _open_raw_tunnel_upstream(self.ctx, host, port)
+                upstream = _open_raw_tunnel_upstream(self.ctx, host, port, resolved_ips=resolved_ips)
             except Exception as e:
-                logger.error(f"Raw tunnel connect failed for {self.ctx.show_identifying(f'{host}:{port}')}: {e}")
+                logger.error(
+                    f"Raw tunnel connect failed for {self.ctx.show_identifying(f'{host}:{port}')}: {self.ctx.format_error(e)}"
+                )
                 self.ctx.stats.record_upstream_failure()
                 self._reject_client(502, "Bad Gateway")
                 return
@@ -531,7 +697,7 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
             ssl_ctx = get_cert_for_host(self.ctx, host)
             client_tls = ssl_ctx.wrap_socket(self.connection, server_side=True)
         except Exception as e:
-            logger.error(f"MITM TLS wrap error for {self.ctx.show_identifying(host)}: {e}")
+            logger.error(f"MITM TLS wrap error for {self.ctx.show_identifying(host)}: {self.ctx.format_error(e)}")
             self.close_connection = True
             return
 
@@ -545,7 +711,7 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
 
             for requests_left in range(MAX_TUNNEL_REQUESTS, 0, -1):
                 try:
-                    parsed = self._parse_mitm_request(rfile)
+                    parsed = self._parse_mitm_request(rfile, wfile)
                 except _BodyTooLargeError:
                     logger.warning("CONNECT-MITM: request body exceeds max_body_size; sending 413")
                     self._write_mitm_error(wfile, 413, "Payload Too Large")
@@ -560,10 +726,12 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
 
                 authority = f"[{host}]" if ":" in host else host
                 url = f"https://{authority}{path}" if port == 443 else f"https://{authority}:{port}{path}"
-                fwd_headers = {k: v for k, v in headers.items() if k.lower() not in _HOP_BY_HOP_HEADERS}
+                fwd_headers = _strip_hop_by_hop_headers(headers, strip_expect_100=True)
                 keep_alive = _wants_keep_alive(headers, version) and requests_left > 1
 
-                status = self._forward_mitm_request(method, url, fwd_headers, body, wfile, keep_alive)
+                status = self._forward_mitm_request(
+                    method, url, fwd_headers, body, wfile, keep_alive, resolved_ips=resolved_ips
+                )
                 if status is None or not keep_alive:
                     break
 
@@ -573,11 +741,11 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
             # after response headers were already forwarded; unreplayable here.
             # Log as a clear warning rather than a handler-crash error.
             if isinstance(e, CurlError) and e.code in (56, 18):
-                logger.warning(f"MITM upstream reset mid-response: {e}")
+                logger.warning(f"MITM upstream reset mid-response: {self.ctx.format_error(e)}")
             elif isinstance(e, (TimeoutError, BrokenPipeError, ConnectionResetError)) or "curl: (23)" in err_msg:
-                logger.debug(f"MITM tunnel closed: {e}")
+                logger.debug(f"MITM tunnel closed: {self.ctx.format_error(e)}")
             else:
-                logger.error(f"MITM handler error: {e}")
+                logger.error(f"MITM handler error: {self.ctx.format_error(e)}")
         finally:
             if rfile:
                 with contextlib.suppress(Exception):
@@ -591,7 +759,9 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
 
         self.close_connection = True
 
-    def _parse_mitm_request(self, rfile: IO[bytes]) -> tuple[str, str, str, dict[str, str], bytes | None] | None:
+    def _parse_mitm_request(
+        self, rfile: IO[bytes], wfile: IO[bytes] | None = None
+    ) -> tuple[str, str, str, dict[str, str], bytes | None] | None:
         """Read one request from the decrypted client stream.
 
         Returns ``(method, path, version, headers, body)`` or ``None`` when the
@@ -631,7 +801,15 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
             raw_pairs.append((k, v))
 
         headers = _collect_headers(raw_pairs)
-        body = _read_request_body(rfile, headers, self.ctx.config.max_body_size)
+        on_continue: Callable[[], None] | None = None
+        if wfile is not None and _expects_100_continue(headers, version):
+
+            def _send_100() -> None:
+                wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                wfile.flush()
+
+            on_continue = _send_100
+        body = _read_request_body(rfile, headers, self.ctx.config.max_body_size, on_continue=on_continue)
         return method, path, version, headers, body
 
     def _write_mitm_error(self, wfile: IO[bytes], code: int, reason: str) -> None:
@@ -648,15 +826,24 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
         reason = http.client.responses.get(status_code, "Unknown")
         wfile.write(f"HTTP/1.1 {status_code} {reason}\r\n".encode())
         raw_resp_headers = _iter_response_headers(resp)
+        skip_headers = _response_skip_headers(raw_resp_headers)
         for k, v in raw_resp_headers:
-            if k.lower() in _SKIP_RESPONSE_HEADERS:
+            if k.lower() in skip_headers:
                 continue
-            wfile.write(f"{k}: {v or ''}\r\n".encode())
+            sanitized = _sanitize_response_header(k, v)
+            if sanitized is None:
+                continue
+            sk, sv = sanitized
+            wfile.write(f"{sk}: {sv}\r\n".encode("latin-1", errors="replace"))
         if _is_bodyless_response(method, status_code):
             if method.upper() == "HEAD" or status_code == 304:
-                cl = next((v for k, v in raw_resp_headers if k.lower() == "content-length" and v), None)
-                if cl:
-                    wfile.write(f"Content-Length: {cl}\r\n".encode())
+                has_content_encoding = any(k.lower() == "content-encoding" and v for k, v in raw_resp_headers)
+                if not has_content_encoding:
+                    cl = next((v for k, v in raw_resp_headers if k.lower() == "content-length" and v), None)
+                    if cl:
+                        cl_clean = cl.strip()
+                        if cl_clean.isascii() and cl_clean.isdigit():
+                            wfile.write(f"Content-Length: {cl_clean}\r\n".encode())
             wfile.write(b"Connection: keep-alive\r\n" if keep_alive else b"Connection: close\r\n")
             wfile.write(b"\r\n")
             wfile.flush()
@@ -680,6 +867,8 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
         body: bytes | None,
         wfile: IO[bytes],
         keep_alive: bool,
+        *,
+        resolved_ips: list[str] | None = None,
     ) -> int | None:
         """Forward one decrypted request upstream and stream the response back.
 
@@ -692,7 +881,11 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
         )
         self.ctx.stats.record_request("mitm")
         started = time.monotonic()
-        r = do_request(self.ctx, method, url, fwd_headers, body, allow_redirects=False)
+        r = (
+            do_request(self.ctx, method, url, fwd_headers, body, allow_redirects=False, resolve_ips=resolved_ips)
+            if resolved_ips is not None
+            else do_request(self.ctx, method, url, fwd_headers, body, allow_redirects=False)
+        )
         if r is None:
             self.ctx.stats.record_request_duration(time.monotonic() - started)
             self.ctx.stats.record_upstream_failure()
@@ -739,33 +932,47 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
             logger.warning(f"HTTP Proxy request from disallowed client: {netblock}")
             self._reject_client(403, "Forbidden client")
             return
-
-        url = self.path
-        if not url.startswith(("http://", "https://")):
-            logger.warning(f"HTTP Proxy bad request: {self.ctx.show_identifying(url)}")
-            self._reject_client(400, "Absolute URL required")
-            return
-
-        parsed = urllib.parse.urlparse(url)
-        host = parsed.hostname or ""
         if not proxy_auth_ok(self.ctx, self.headers.get("Proxy-Authorization")):
             logger.warning(f"HTTP Proxy request with missing/invalid proxy auth from {netblock}")
             self._reject_client(407, "Proxy Authentication Required")
             return
+
+        url = self.path
+        parsed = urllib.parse.urlparse(url)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https") or url[: len(scheme) + 3].lower() != f"{scheme}://" or not parsed.hostname:
+            logger.warning(f"HTTP Proxy bad request: {self.ctx.show_identifying(url)}")
+            self._reject_client(400, "Absolute URL required")
+            return
+        if not url.startswith(f"{scheme}://"):
+            url = f"{scheme}{url[len(scheme) :]}"
+
+        host = parsed.hostname
         if is_host_blocked(self.ctx, host):
             logger.warning(f"HTTP Proxy request to blocked host: {self.ctx.show_identifying(host)}")
             self._reject_client(403, "Forbidden host")
             return
-        if is_target_private(self.ctx, host):
-            logger.warning(f"HTTP Proxy request to private target blocked: {self.ctx.show_identifying(host)}")
-            self._reject_client(403, "Forbidden private target")
-            return
+        resolved_ips: list[str] | None = None
+        if self.ctx.config.block_private_ips:
+            resolved_ips = resolve_and_validate_target(self.ctx, host)
+            if resolved_ips is None:
+                logger.warning(f"HTTP Proxy request to private target blocked: {self.ctx.show_identifying(host)}")
+                self._reject_client(403, "Forbidden private target")
+                return
         if not self.ctx.config.quiet:
             logger.info(f"{self.command} request from {netblock} to {self.ctx.show_identifying(host)}")
 
         raw_headers = _collect_headers(self.headers.items())
+        on_continue: Callable[[], None] | None = None
+        if _expects_100_continue(raw_headers, self.request_version):
+
+            def _send_http_100() -> None:
+                self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                self.wfile.flush()
+
+            on_continue = _send_http_100
         try:
-            body = _read_request_body(self.rfile, raw_headers, self.ctx.config.max_body_size)
+            body = _read_request_body(self.rfile, raw_headers, self.ctx.config.max_body_size, on_continue=on_continue)
         except _BodyTooLargeError:
             logger.warning("HTTP Proxy: request body exceeds max_body_size; sending 413")
             self._reject_client(413, "Payload Too Large")
@@ -779,7 +986,7 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
 
-        headers = {k: v for k, v in raw_headers.items() if k.lower() not in _HOP_BY_HOP_HEADERS}
+        headers = _strip_hop_by_hop_headers(raw_headers, strip_expect_100=True)
 
         logger.debug(
             f"HTTP Proxy proxying request: {self.command} {self.ctx.show_identifying(url)} (headers={sanitize_headers(headers)})"
@@ -787,7 +994,11 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
 
         self.ctx.stats.record_request("plain_http")
         started = time.monotonic()
-        resp = do_request(self.ctx, self.command, url, headers, body)
+        resp = (
+            do_request(self.ctx, self.command, url, headers, body, resolve_ips=resolved_ips)
+            if resolved_ips is not None
+            else do_request(self.ctx, self.command, url, headers, body)
+        )
         if resp is None:
             self.ctx.stats.record_request_duration(time.monotonic() - started)
             logger.error(f"HTTP Proxy upstream request failed for: {self.ctx.show_identifying(url)}")
@@ -800,15 +1011,26 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
 
         try:
             raw_resp_headers = _iter_response_headers(resp)
-            resp_headers = [(k, v or "") for k, v in raw_resp_headers if k.lower() not in _SKIP_RESPONSE_HEADERS]
+            skip_headers = _response_skip_headers(raw_resp_headers)
+            resp_headers: list[tuple[str, str]] = []
+            for k, v in raw_resp_headers:
+                if k.lower() in skip_headers:
+                    continue
+                sanitized = _sanitize_response_header(k, v)
+                if sanitized is not None:
+                    resp_headers.append(sanitized)
             if _is_bodyless_response(self.command, resp.status_code):
                 self.send_response(resp.status_code)
                 for key, val in resp_headers:
                     self.send_header(key, val)
-                if self.command == "HEAD" or resp.status_code == 304:
-                    cl = next((v for k, v in raw_resp_headers if k.lower() == "content-length" and v), None)
-                    if cl:
-                        self.send_header("Content-Length", cl)
+                if self.command.upper() == "HEAD" or resp.status_code == 304:
+                    has_content_encoding = any(k.lower() == "content-encoding" and v for k, v in raw_resp_headers)
+                    if not has_content_encoding:
+                        cl = next((v for k, v in raw_resp_headers if k.lower() == "content-length" and v), None)
+                        if cl:
+                            cl_clean = cl.strip()
+                            if cl_clean.isascii() and cl_clean.isdigit():
+                                self.send_header("Content-Length", cl_clean)
                 self.send_header("Connection", "close")
                 self.end_headers()
             else:
@@ -825,14 +1047,18 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
                         self.wfile.write(b"\r\n")
                 self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
+            self.close_connection = True
             if not self.ctx.config.quiet:
                 logger.info(f"HTTP Proxy {self.command} {self.ctx.show_identifying(url)} -> {resp.status_code}")
         except Exception as e:
+            self.close_connection = True
             err_msg = str(e)
             if isinstance(e, (BrokenPipeError, ConnectionResetError)) or "curl: (23)" in err_msg:
-                logger.debug(f"HTTP Proxy client disconnected mid-stream: {e}")
+                logger.debug(f"HTTP Proxy client disconnected mid-stream: {self.ctx.format_error(e)}")
             else:
-                logger.error(f"HTTP Proxy handler error for {self.ctx.show_identifying(url)}: {e}")
+                logger.error(
+                    f"HTTP Proxy handler error for {self.ctx.show_identifying(url)}: {self.ctx.format_error(e)}"
+                )
         finally:
             self.ctx.stats.record_request_duration(time.monotonic() - started)
             resp.close()
@@ -862,6 +1088,8 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         self.ctx = ctx
         self.bind_host: str = server_address[0]
         self.pending_logs: list[tuple[int, str]] = []
+        self._reload_requested: bool = False
+        self.on_reload: Callable[[], None] | None = None
         self._thread_slots: threading.BoundedSemaphore | None = (
             threading.BoundedSemaphore(ctx.config.max_threads) if ctx.config.max_threads > 0 else None
         )
@@ -872,8 +1100,16 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
             pass
         super().__init__(server_address, RequestHandlerClass)
 
+    def request_reload(self) -> None:
+        """Mark a deferred access-list reload to run in ``service_actions()`` (signal-safe)."""
+        self._reload_requested = True
+
     def service_actions(self) -> None:
-        """Emit any log messages deferred by POSIX signal handlers."""
+        """Run deferred reloads and emit any log messages queued by POSIX signal handlers."""
+        if self._reload_requested:
+            self._reload_requested = False
+            if self.on_reload is not None:
+                self.on_reload()
         while self.pending_logs:
             level, msg = self.pending_logs.pop(0)
             logger.log(level, msg)

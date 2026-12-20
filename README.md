@@ -15,7 +15,7 @@ HTTP/HTTPS proxy that impersonates browser TLS fingerprints using [curl_cffi](ht
 
 `impersonate-proxy` does **not** attempt to manually re-implement browser headers or replicate `curl-impersonate` in Python. Instead, it acts as a lightweight adapter:
 - **Strips** conflicting non-browser client headers (e.g. `User-Agent: python-httpx`) so native `curl-impersonate` defaults shine through.
-- **Preserves** request payload, auth, and shape semantics (`Cookie`, `Authorization`, `Host`, `Sec-Fetch-*` for XHR).
+- **Preserves** request payload, auth, and shape semantics (`Cookie`, `Authorization`, `Sec-Fetch-*` for XHR; `Host` is stripped as hop-by-hop and derived from the target URL by `curl_cffi`).
 - **Delegates** all browser TLS fingerprinting and header generation directly to `curl-impersonate` via `curl_cffi`.
 - **Overrides** curl_cffi's residual tells with a curated, platform-coherent fingerprint — full-build User-Agent, complete `Sec-CH-UA` family, and canonical HTTP/2 header order for Chrome targets, UA-only for Firefox targets — enabled by default (`--no-fingerprint-real` to disable).
 
@@ -27,19 +27,20 @@ GHCR: [github.com/psaintelligence/impersonate-proxy/pkgs/container](https://gith
 
 ## Quick Start (Docker)
 
-Spin up the proxy container:
+Spin up the proxy container (bound to loopback `127.0.0.1:8899` with a named Docker volume so the non-root container user can create and persist `ca.crt`/`ca.key` cleanly):
 
 ```bash
-docker run --rm -p 8899:8899 \
-  -v /tmp/impersonate-certs:/home/impersonate/.config/impersonate-proxy \
+docker run -d --name impersonate-proxy -p 127.0.0.1:8899:8899 \
+  -v impersonate-proxy-ca-certs:/home/impersonate/.config/impersonate-proxy \
   ghcr.io/psaintelligence/impersonate-proxy:latest
 ```
 
-Once started, configure your client to trust the CA and use the proxy:
+Once started, copy out the generated CA certificate and configure your client to trust it:
 
 ```bash
-# Export the generated CA cert to trust the proxy
-export SSL_CERT_FILE=/tmp/impersonate-certs/ca.crt
+# Copy the generated CA cert from the running container
+docker cp impersonate-proxy:/home/impersonate/.config/impersonate-proxy/ca.crt /tmp/impersonate-ca.crt
+export SSL_CERT_FILE=/tmp/impersonate-ca.crt
 
 # Issue request through the proxy
 curl --silent -x http://127.0.0.1:8899 https://tls.browserleaks.com/json

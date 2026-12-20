@@ -208,7 +208,7 @@ def _generate_and_publish_ca(ctx: ProxyContext, key_path: str, cert_path: str) -
         .serial_number(x509.random_serial_number())
         .not_valid_before(now_utc - datetime.timedelta(days=1))
         .not_valid_after(now_utc + datetime.timedelta(days=365))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
         .add_extension(subject_key_id, critical=False)
         .add_extension(
             x509.KeyUsage(

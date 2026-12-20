@@ -626,7 +626,28 @@ class TestConnectSecurityHardening:
                 tls.close()
             assert status == 400
 
-    @pytest.mark.parametrize("bad_target", [":443", "example.com:0", "example.com:70000", "::1"])
+    @pytest.mark.parametrize(
+        "bad_target",
+        [
+            ":443",
+            "example.com:0",
+            "example.com:70000",
+            "::1",
+            "x@internal.corp:443",
+            "user:pass@internal.corp:443",
+            "example.com/path:443",
+            "example.com?q=1:443",
+            "example.com#frag:443",
+            "bad host.test:443",
+            "a..b.test:443",
+            "-leading.test:443",
+            "127.1:443",
+            "2130706433:443",
+            "0177.0.0.1:443",
+            "[not-ipv6]:443",
+            "[fe80::1%eth0]:443",
+        ],
+    )
     def test_connect_rejects_invalid_authority_and_port(self, mitm_proxy, bad_target: str):
         _, proxy_url, _ = mitm_proxy
         port = int(proxy_url.rsplit(":", 1)[1])
@@ -637,3 +658,203 @@ class TestConnectSecurityHardening:
         finally:
             raw.close()
         assert status == 400
+
+    def test_connect_rejects_userinfo_bypass_before_block_host_or_cert(self):
+        """CONNECT x@internal.corp:443 must fail 400 before block-host/raw-tunnel/cert generation."""
+        with tempfile.TemporaryDirectory() as ca_dir:
+            ctx = ProxyContext(
+                ProxyConfig(
+                    ca_dir=ca_dir,
+                    block_hosts=("internal.corp",),
+                    raw_tunnel_hosts=("internal.corp",),
+                )
+            )
+            init_ca(ctx, ca_dir)
+            server, proxy_url = start_proxy(ctx)
+            port = int(proxy_url.rsplit(":", 1)[1])
+            try:
+                with patch("impersonate_proxy.server.get_cert_for_host") as mock_cert:
+                    raw = socket.create_connection(("127.0.0.1", port), timeout=10)
+                    try:
+                        raw.sendall(b"CONNECT x@internal.corp:443 HTTP/1.1\r\nHost: internal.corp\r\n\r\n")
+                        status, _ = _read_response(raw)
+                    finally:
+                        raw.close()
+                    assert status == 400
+                    mock_cert.assert_not_called()
+            finally:
+                server.shutdown()
+                ctx.clear_session_pool()
+
+    def test_mitm_sanitizes_upstream_response_crlf_headers(self, mitm_proxy):
+        """Upstream response headers containing CR/LF must be dropped so they cannot split MITM responses."""
+        from curl_cffi.requests.headers import Headers
+
+        _, proxy_url, ca_dir = mitm_proxy
+        resp = _FakeResponse(status_code=200, body=b"safe-body")
+        resp.headers = Headers(
+            [
+                ("Content-Type", "text/plain"),
+                ("X-Evil", "ok\r\nHTTP/1.1 200 OK\r\nX-Injected: pwn"),
+                ("X-Good", "clean"),
+            ]
+        )
+        with patch("impersonate_proxy.server.do_request", lambda *a, **k: resp):
+            tls = _open_tunnel(proxy_url, "crlf.test", ca_dir)
+            try:
+                tls.sendall(b"GET /1 HTTP/1.1\r\nHost: crlf.test\r\n\r\n")
+                s1, b1 = _read_response(tls)
+                tls.sendall(b"GET /2 HTTP/1.1\r\nHost: crlf.test\r\nConnection: close\r\n\r\n")
+                raw2 = b""
+                while True:
+                    chunk = tls.recv(4096)
+                    if not chunk:
+                        break
+                    raw2 += chunk
+            finally:
+                tls.close()
+        assert (s1, b1) == (200, b"safe-body")
+        assert b"X-Injected" not in raw2
+        assert b"X-Evil" not in raw2
+        assert b"X-Good: clean\r\n" in raw2
+
+    def test_mitm_head_omits_compressed_content_length_when_encoding_stripped(self, mitm_proxy):
+        """HEAD with Content-Encoding: gzip must not forward mismatched compressed Content-Length."""
+        _, proxy_url, ca_dir = mitm_proxy
+        resp = _FakeResponse(status_code=200, body=b"")
+        resp.headers["Content-Encoding"] = "gzip"
+        resp.headers["Content-Length"] = "123"
+        with patch("impersonate_proxy.server.do_request", lambda *a, **k: resp):
+            tls = _open_tunnel(proxy_url, "head-gzip.test", ca_dir)
+            try:
+                tls.sendall(b"HEAD /compressed HTTP/1.1\r\nHost: head-gzip.test\r\nConnection: close\r\n\r\n")
+                raw = b""
+                while True:
+                    chunk = tls.recv(4096)
+                    if not chunk:
+                        break
+                    raw += chunk
+            finally:
+                tls.close()
+        head = raw.partition(b"\r\n\r\n")[0].decode("latin-1")
+        assert head.startswith("HTTP/1.1 200 ")
+        assert "content-encoding:" not in head.lower()
+        assert "content-length:" not in head.lower()
+
+    def test_mitm_strips_connection_nominated_hop_by_hop_headers(self, mitm_proxy):
+        """Headers listed in incoming Connection header must be stripped (RFC 9110 §7.6.1)."""
+        _, proxy_url, ca_dir = mitm_proxy
+        seen: list[dict[str, str]] = []
+
+        def fake_do_request(c, method, url, headers, body, allow_redirects=False):
+            seen.append(dict(headers))
+            return _FakeResponse()
+
+        with patch("impersonate_proxy.server.do_request", fake_do_request):
+            tls = _open_tunnel(proxy_url, "hop.test", ca_dir)
+            try:
+                tls.sendall(
+                    b"GET /x HTTP/1.1\r\n"
+                    b"Host: hop.test\r\n"
+                    b"Connection: close, X-Hop-Secret, X-Temp\r\n"
+                    b"X-Hop-Secret: secret\r\n"
+                    b"X-Temp: dropme\r\n"
+                    b"X-Keep: yes\r\n\r\n"
+                )
+                status, _ = _read_response(tls)
+            finally:
+                tls.close()
+        assert status == 200
+        assert seen == [{"X-Keep": "yes"}]
+
+    def test_mitm_expect_100_continue_and_413_without_100(self, mitm_proxy):
+        """Expect: 100-continue emits 100 Continue before reading body, but omits it on 413."""
+        ctx, proxy_url, ca_dir = mitm_proxy
+        ctx.config.max_body_size = 16
+        seen: list[tuple[dict[str, str], bytes | None]] = []
+
+        def fake_do_request(c, method, url, headers, body, allow_redirects=False):
+            seen.append((dict(headers), body))
+            return _FakeResponse()
+
+        with patch("impersonate_proxy.server.do_request", fake_do_request):
+            tls = _open_tunnel(proxy_url, "expect.test", ca_dir)
+            try:
+                tls.sendall(
+                    b"POST /upload HTTP/1.1\r\n"
+                    b"Host: expect.test\r\n"
+                    b"Expect: 100-continue\r\n"
+                    b"Content-Length: 5\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                interim = tls.recv(4096)
+                assert interim == b"HTTP/1.1 100 Continue\r\n\r\n"
+                tls.sendall(b"hello")
+                status, _ = _read_response(tls)
+            finally:
+                tls.close()
+        assert status == 200
+        assert seen == [({"Content-Length": "5"}, b"hello")]
+
+        # Oversized body must get 413 immediately without 100 Continue.
+        with patch("impersonate_proxy.server.do_request", fake_do_request):
+            tls = _open_tunnel(proxy_url, "expect.test", ca_dir)
+            try:
+                tls.sendall(
+                    b"POST /big HTTP/1.1\r\nHost: expect.test\r\nExpect: 100-continue\r\nContent-Length: 999\r\n\r\n"
+                )
+                resp_raw = tls.recv(4096)
+            finally:
+                tls.close()
+        assert not resp_raw.startswith(b"HTTP/1.1 100")
+        assert b"413" in resp_raw.split(b"\r\n", 1)[0]
+
+    def test_curl_error_redacted_in_logs_when_debug_false(self, mitm_proxy, caplog):
+        """CurlError messages leaking hostnames/proxy details must be redacted when debug=False."""
+        import logging
+
+        from curl_cffi import CurlError
+
+        from impersonate_proxy.session_pool import do_request
+
+        ctx, proxy_url, ca_dir = mitm_proxy
+        ctx.config.debug = False
+        secret_err = CurlError(
+            "Failed to perform, curl: (6) Could not resolve host: secret.internal.corp via http://user:pw@10.0.0.9:8080",
+            code=6,
+        )
+
+        # 1. session_pool.do_request redacts CurlError when debug=False.
+        with (
+            caplog.at_level(logging.ERROR, logger="impersonate-proxy"),
+            patch("impersonate_proxy.session_pool._issue_request", side_effect=secret_err),
+        ):
+            assert do_request(ctx, "GET", "https://secret.internal.corp/api", {}, None) is None
+        error_msgs = [r.message for r in caplog.records if r.levelno >= logging.ERROR]
+        assert any("CurlError(code=6)" in m for m in error_msgs)
+        assert not any("secret.internal.corp" in m or "10.0.0.9" in m or "user:pw" in m for m in error_msgs)
+
+        # 2. MITM mid-stream CurlError(code=56) redacts details when debug=False.
+        caplog.clear()
+
+        class _ResettingResponse(_FakeResponse):
+            def iter_content(self):
+                raise CurlError("Recv failure: Connection reset by peer 10.20.30.40", code=56)
+
+        with (
+            caplog.at_level(logging.WARNING, logger="impersonate-proxy"),
+            patch("impersonate_proxy.server.do_request", lambda *a, **k: _ResettingResponse()),
+        ):
+            tls = _open_tunnel(proxy_url, "reset.test", ca_dir)
+            try:
+                tls.sendall(b"GET /stream HTTP/1.1\r\nHost: reset.test\r\nConnection: close\r\n\r\n")
+                tls.recv(4096)
+            finally:
+                tls.close()
+        warn_msgs = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
+        assert any("CurlError(code=56)" in m for m in warn_msgs)
+        assert not any("10.20.30.40" in m for m in warn_msgs)
+
+        # 3. debug=True retains full error text for diagnostics.
+        ctx.config.debug = True
+        assert "secret.internal.corp" in ctx.format_error(secret_err)

@@ -1,0 +1,36 @@
+# Version control & editor metadata
+.git
+.gitignore
+.idea
+.vscode
+
+# Agent & developer scratch directories
+.agents
+_dev
+
+# Virtual environments & caches
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+htmlcov
+
+# Build artifacts
+dist
+build
+*.egg-info
+
+# Secrets & local env files
+.env
+.env.*
+
+# Docs, tests, and CI not needed in runtime image
+docs
+tests
+.github
+Makefile
+docker-compose.yml

@@ -25,15 +25,15 @@ impersonate-proxy
 
 ## Docker Installation (Recommended)
 
-Running the proxy via Docker is recommended for isolated operation and to persist certificate states easily.
+Running the proxy via Docker is recommended for isolated operation and to persist certificate states easily. Use a named Docker volume (or a pre-created host directory writable by UID/GID `10001`) so the non-root container user starts cleanly out of the box, and bind published ports to loopback (`127.0.0.1`) unless intentionally exposing the proxy with `--proxy-auth` / `--allow-from`:
 
 ```bash
-docker run --rm -p 8899:8899 \
-  -v /tmp/impersonate-certs:/home/impersonate/.config/impersonate-proxy \
+docker run -d --name impersonate-proxy -p 127.0.0.1:8899:8899 \
+  -v impersonate-proxy-ca-certs:/home/impersonate/.config/impersonate-proxy \
   ghcr.io/psaintelligence/impersonate-proxy:latest
 ```
 
-The container runs as a dedicated non-root user (`impersonate`) and ships a
+The container runs as a dedicated non-root numeric user (`10001:10001`, `impersonate`) and ships a
 `HEALTHCHECK` that probes both the local loopback `/healthz` endpoint and an
 end-to-end proxied request to Microsoft's lightweight connectivity probe
 (`http://edge-http.microsoft.com/captiveportal/generate_204`). Override the
@@ -47,7 +47,7 @@ services:
   proxy:
     image: ghcr.io/psaintelligence/impersonate-proxy:latest
     ports:
-      - "8899:8899"
+      - "127.0.0.1:8899:8899"
     environment:
       - IMPERSONATE_PROXY_IMPERSONATE=chrome
       - IMPERSONATE_PROXY_DEBUG=false
@@ -79,7 +79,7 @@ usage: impersonate-proxy [-h] [--port PORT] [--host HOST]
                          [--raw-tunnel-host RAW_TUNNEL_HOST]
                          [--block-private-ips] [--proxy-auth PROXY_AUTH]
                          [--allow-from ALLOW_FROM] [--stats-port STATS_PORT]
-                         [--max-threads MAX_THREADS]
+                         [--stats-host STATS_HOST] [--max-threads MAX_THREADS]
                          [--log-format {text,json}] [--ca-dir CA_DIR]
                          [--debug] [--quiet]
 
@@ -161,13 +161,18 @@ options:
                         IMPERSONATE_PROXY_PROXY_AUTH)
   --allow-from ALLOW_FROM
                         Comma-separated client allowlist: bare IPs (matched
-                        via the /24 or /64 auto-netblock, e.g. 192.168.1.7) or
-                        explicit CIDRs (e.g. 10.0.0.0/8; supports
-                        @/path/to/file and SIGHUP reload); other clients are
-                        refused with 403. Or IMPERSONATE_PROXY_ALLOW_FROM
+                        via the /24 or /64 auto-netblock, e.g. 192.168.1.7;
+                        use /32 or /128 for a single host) or explicit CIDRs
+                        (e.g. 10.0.0.0/8; supports @/path/to/file and SIGHUP
+                        reload); other clients are refused with 403. Or
+                        IMPERSONATE_PROXY_ALLOW_FROM
   --stats-port STATS_PORT
                         Serve Prometheus metrics at /metrics on this port (off
                         by default, or IMPERSONATE_PROXY_STATS_PORT)
+  --stats-host STATS_HOST
+                        Host interface to bind the optional --stats-port
+                        metrics server to (default: 127.0.0.1 loopback-only,
+                        or IMPERSONATE_PROXY_STATS_HOST)
   --max-threads MAX_THREADS
                         Maximum concurrent handler threads; excess connections
                         wait in the listen backlog (default: 0 = unlimited, or
@@ -194,7 +199,8 @@ The two header-mode flags are mutually exclusive. The default mode is
 `IMPERSONATE_PROXY_BLOCK_HOST`, `IMPERSONATE_PROXY_RAW_TUNNEL_HOST`,
 `IMPERSONATE_PROXY_BLOCK_PRIVATE_IPS`, `IMPERSONATE_PROXY_PROXY_AUTH`,
 `IMPERSONATE_PROXY_ALLOW_FROM`, `IMPERSONATE_PROXY_STATS_PORT`,
-`IMPERSONATE_PROXY_MAX_THREADS`, and `IMPERSONATE_PROXY_LOG_FORMAT`.
+`IMPERSONATE_PROXY_STATS_HOST`, `IMPERSONATE_PROXY_MAX_THREADS`, and
+`IMPERSONATE_PROXY_LOG_FORMAT`.
 
 `--block-host`, `--allow-from`, and `--raw-tunnel-host` also accept `@/path/to/file`
 entries (one item per line, `#` comments ignored) and reload live on `SIGHUP`
@@ -230,8 +236,14 @@ impersonate-proxy --host 0.0.0.0 \
   plain-HTTP requests in constant time; unauthorized clients receive
   `407 Proxy Authentication Required` with a `Proxy-Authenticate` challenge.
 - `--allow-from` refuses clients outside the listed netblocks with `403`.
-- `--block-private-ips` blocks requests targeting private, loopback, link-local
-  (`169.254.169.254`), CGNAT, ULA, or multicast IP addresses with `403`.
+  !!! warning "Bare IP entries match a full `/24` or `/64`"
+      A bare IP entry such as `--allow-from 192.168.1.7` matches the entire `/24` subnet (`192.168.1.0/24`) for IPv4 or `/64` prefix for IPv6. To allow only a single host, specify an explicit `/32` (IPv4) or `/128` (IPv6) CIDR (e.g. `192.168.1.7/32`).
+- `--block-private-ips` resolves targets once, rejects any private, loopback, link-local
+  (`169.254.169.254`), CGNAT, ULA, or multicast IP addresses with `403`, and pins the validated
+  IP(s) on the outgoing connection (via libcurl `CURLOPT_RESOLVE` or direct socket connect in
+  raw-tunnel mode) to prevent DNS rebinding TOCTOU. When combined with `--dns`, SSRF-checked
+  direct connections use the system-resolved pinned IPs (with a startup warning) to prevent
+  split-horizon bypasses.
 - `--raw-tunnel-host` relays matched `CONNECT` hosts as raw TCP tunnels without
   MITM decryption (useful for certificate-pinned apps or WebSockets).
 - `--block-host`, `--allow-from`, and `--raw-tunnel-host` accept `@/path/to/file`
