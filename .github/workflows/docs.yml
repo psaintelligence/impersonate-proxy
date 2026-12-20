@@ -1,3 +1,5 @@
+# Once psaintelligence/github-workflows-public is pushed and tagged, this can be replaced with:
+# uses: psaintelligence/github-workflows-public/.github/workflows/docs-mkdocs.yml@<40-char-sha> # v1.0.0
 name: docs
 
 on:
@@ -15,11 +17,10 @@ on:
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: docs-deploy-${{ github.ref }}
+  group: docs-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -27,25 +28,30 @@ env:
   UV_PROJECT_ENVIRONMENT: /home/runner/.local/venvs/impersonate-proxy-docs
   UV_CACHE_DIR: /tmp/.uv-cache-impersonate-proxy-docs
   UV_LINK_MODE: copy
+  NO_MKDOCS_2_WARNING: "1"
+  DISABLE_MKDOCS_2_WARNING: "true"
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.2.0
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
           enable-cache: true
+          cache-dependency-glob: docs/uv.lock
 
       - name: Sync docs dependencies
         working-directory: docs
@@ -66,19 +72,20 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.2.0
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
           enable-cache: true
+          cache-dependency-glob: docs/uv.lock
 
       - name: Sync docs dependencies
         working-directory: docs
@@ -86,4 +93,4 @@ jobs:
 
       - name: Deploy docs to GitHub Pages
         working-directory: docs
-        run: uv run mkdocs gh-deploy --force
+        run: uv run mkdocs gh-deploy --force --strict

@@ -50,6 +50,7 @@ theme:
     - navigation.top
     - search.highlight
     - navigation.tabs
+    - navigation.tabs.sticky
 
 # Additional configuration
 extra:
@@ -79,20 +80,6 @@ plugins:
       minify_js: true
       minify_css: true
       minify_html: true
-  - mkdocstrings:
-      default_handler: python
-      handlers:
-        python:
-          paths: [../src]
-          options:
-            heading_level: 3
-            show_root_heading: true
-            show_root_full_path: true
-            show_symbol_type_heading: true
-            show_symbol_type_toc: true
-            signature_crossrefs: true
-            separate_signature: true
-            show_signature_annotations: true
 
 markdown_extensions:
   - abbr

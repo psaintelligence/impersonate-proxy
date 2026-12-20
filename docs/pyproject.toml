@@ -1,52 +1,15 @@
 [project]
 name = "impersonate-proxy-docs"
 version = "0.1.0"
-description = "impersonate-proxy Docs"
-readme = "README.md"
+description = "Impersonate Proxy Documentation"
 requires-python = ">=3.12, <4"
-
 dependencies = [
-    "babel",
-    "certifi",
-    "charset-normalizer",
-    "click",
-    "colorama",
-    "ghp-import",
-    "griffe",
-    "idna",
-    "jinja2",
-    "markdown",
-    "markupsafe",
-    "mergedeep",
-    "mkdocs",
-    "mkdocs-autorefs",
-    "mkdocs-material",
-    "mkdocs-material-extensions",
-    "mkdocs-minify-plugin",
-    "mkdocs-redirects",
-    "mkdocstrings",
-    "mkdocstrings-python",
-    "mksync",
-    "networkx",
-    "packaging",
-    "paginate",
-    "pathspec",
-    "platformdirs",
-    "pygments",
-    "pymdown-extensions",
-    "python-adjudicator",
-    "python-dateutil",
-    "pyyaml",
-    "pyyaml-env-tag",
-    "regex",
-    "requests",
-    "six",
-    "typeapi",
-    "typing-extensions",
-    "urllib3",
-    "watchdog",
-    "impersonate-proxy",
+    "mkdocs>=1.6,<2",
+    "mkdocs-material>=9.5",
+    "mkdocs-minify-plugin>=0.8",
+    "mkdocs-redirects>=1.2",
+    "pymdown-extensions>=10.0",
 ]
 
-[tool.uv.sources]
-impersonate-proxy = { path = ".." }
+[tool.uv]
+exclude-newer = "14 days ago"
