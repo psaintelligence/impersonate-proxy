@@ -17,6 +17,7 @@ nav = [
         { "How It Works" = "workflow.md" },
         { "License" = "license.md" },
     ] },
+    { "PyPI" = "https://pypi.org/project/impersonate-proxy/" },
     { "GitHub" = "https://github.com/psaintelligence" },
     { "PSA Intelligence" = "https://www.psaintelligence.com/" },
 ]
