@@ -59,7 +59,7 @@ jobs:
   container:
     needs: [tag-alignment, project-tests]
     if: always() && needs.tag-alignment.result == 'success' && (needs.project-tests.result == 'success' || needs.project-tests.result == 'skipped')
-    uses: psaintelligence/github-workflows-public/.github/workflows/container-publish.yml@b1e23c289c5910602283fec97d983607f673dd21 # v1.1.0
+    uses: psaintelligence/github-workflows-public/.github/workflows/container-publish.yml@d7eb5e4656e00aab25d691b7aa3e2148ba8c4b0b # v1.3.0
     permissions:
       contents: read
       packages: write

@@ -1,4 +1,4 @@
-name: Publish to PyPI
+name: publish
 
 on:
   push:
@@ -12,88 +12,54 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  tag-alignment:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+  tests:
+    name: "Test suite (reusable)"
+    uses: psaintelligence/github-workflows-public/.github/workflows/python-test.yml@d7eb5e4656e00aab25d691b7aa3e2148ba8c4b0b # v1.3.0
     permissions:
       contents: read
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    with:
+      python_versions: '["3.12", "3.13", "3.14"]'
+      lint_paths: "src tests docker"
+      coverage_package: impersonate_proxy
+      pytest_args: "tests/ -vv"
+      cross_platform: false
+      smoke_command: "import impersonate_proxy; assert impersonate_proxy.__version__; print('-> impersonate-proxy', impersonate_proxy.__version__)"
+      smoke_cli: "impersonate-proxy --version"
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version-file: "pyproject.toml"
-
-      - name: Verify git tag matches package version
-        run: |
-          TAG_VERSION="${GITHUB_REF#refs/tags/v}"
-          PKG_VERSION=$(python -c "import sys; sys.path.insert(0, 'src'); import impersonate_proxy; print(impersonate_proxy.__version__)")
-          echo "Tag version: $TAG_VERSION"
-          echo "Package version: $PKG_VERSION"
-          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
-            echo "::error::Pushed git tag '$TAG_VERSION' does not match package version '$PKG_VERSION' in impersonate-proxy"
-            exit 1
-          fi
-
-  project-tests:
-    uses: ./.github/workflows/project-tests.yml
+  build:
+    name: "Build, Checksum & SBOM"
+    needs: [tests]
+    uses: psaintelligence/github-workflows-public/.github/workflows/python-build.yml@d7eb5e4656e00aab25d691b7aa3e2148ba8c4b0b # v1.3.0
     permissions:
       contents: read
+    with:
+      version_file: src/impersonate_proxy/__init__.py
 
-  build-and-publish:
-    needs: [project-tests, tag-alignment]
+  publish-pypi:
+    name: "Publish to PyPI (OIDC)"
+    needs: [build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: pypi
     permissions:
       id-token: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Publish package to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/packages/
+
+  github-release:
+    name: "Attest & Create GitHub Release"
+    needs: [build, publish-pypi]
+    uses: psaintelligence/github-workflows-public/.github/workflows/python-release.yml@d7eb5e4656e00aab25d691b7aa3e2148ba8c4b0b # v1.3.0
+    permissions:
+      id-token: write
       attestations: write
       contents: write
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-
-      - name: Build sdist and wheel
-        run: uv build
-
-      - name: Generate CycloneDX SBOM
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: fs
-          scan-ref: .
-          format: cyclonedx
-          output: impersonate-proxy.cdx.json
-
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            dist/*.whl
-            dist/*.tar.gz
-            impersonate-proxy.cdx.json
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
-        with:
-          generate_release_notes: true
-          files: |
-            dist/*.whl
-            dist/*.tar.gz
-            impersonate-proxy.cdx.json
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

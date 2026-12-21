@@ -6,64 +6,20 @@ on:
   pull_request:
     branches: ["main"]
   workflow_call:
+  workflow_dispatch:
 
-permissions:
-  contents: read
-
-concurrency:
-  # Prefix with 'project-tests-' so reusable workflow_call invocations never
-  # share a concurrency group with their caller (github.workflow resolves to
-  # the caller's workflow name inside a reusable workflow).
-  group: project-tests-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions: {}
 
 jobs:
-  project-tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      UV_PROJECT_ENVIRONMENT: /home/runner/.local/venvs/impersonate-proxy
-      UV_CACHE_DIR: /tmp/.uv-cache-impersonate-proxy
-      UV_LINK_MODE: copy
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.12", "3.13", "3.14"]
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-
-      - name: Sync dependencies
-        run: uv sync --locked --group dev
-
-      - name: Lint and Format check
-        run: uv run --group dev ruff check src tests docker && uv run --group dev ruff format --check src tests docker
-
-      - name: Type check
-        run: uv run --group dev basedpyright
-
-      - name: Run tests
-        run: uv run --group dev pytest tests/ -v --cov=impersonate_proxy --cov-report=term-missing
-
-      - name: Verify CLI
-        run: uv run impersonate-proxy --help
-
-      - name: Build and smoke-test wheel
-        run: |
-          TMP_DIR="$(mktemp -d "${RUNNER_TEMP}/impersonate-proxy-smoke-XXXXXX")"
-          trap 'rm -rf "$TMP_DIR"' EXIT
-          uv build --wheel --out-dir "$TMP_DIR/dist"
-          uv venv "$TMP_DIR/venv"
-          uv pip install --python "$TMP_DIR/venv/bin/python" "$TMP_DIR/dist"/*.whl
-          "$TMP_DIR/venv/bin/impersonate-proxy" --version
-          "$TMP_DIR/venv/bin/impersonate-proxy" --help >/dev/null
+  tests:
+    uses: psaintelligence/github-workflows-public/.github/workflows/python-test.yml@d7eb5e4656e00aab25d691b7aa3e2148ba8c4b0b # v1.3.0
+    permissions:
+      contents: read
+    with:
+      python_versions: '["3.12", "3.13", "3.14"]'
+      lint_paths: "src tests docker"
+      coverage_package: impersonate_proxy
+      pytest_args: "tests/ -vv"
+      cross_platform: false
+      smoke_command: "import impersonate_proxy; assert impersonate_proxy.__version__; print('-> impersonate-proxy', impersonate_proxy.__version__)"
+      smoke_cli: "impersonate-proxy --version"
