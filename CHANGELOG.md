@@ -5,6 +5,12 @@ All notable changes to `impersonate-proxy` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-21
+
+### Fixed
+- Fixed ShellCheck `SC2329` failure in `docker/test.sh` by replacing `cleanup()` with an inline `trap`.
+- Fixed CycloneDX SBOM output path in `.github/workflows/publish.yml` (`impersonate-proxy.cdx.json` at workspace root instead of nonexistent `sbom/` directory) and used explicit `dist/*.whl` and `dist/*.tar.gz` globs for provenance attestation and GitHub Release assets (excluding `dist/.gitignore`).
+
 ## [0.8.0] - 2026-12-21
 
 ### Added

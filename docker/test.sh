@@ -8,10 +8,7 @@ docker run --rm --entrypoint impersonate-proxy "${IMAGE}" --version
 
 echo "Starting container smoke test for ${IMAGE}"
 CID="$(docker run -d --rm "${IMAGE}")"
-cleanup() {
-  docker stop "${CID}" >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
+trap 'docker stop "${CID}" >/dev/null 2>&1 || true' EXIT
 
 for _ in $(seq 1 20); do
   if docker exec "${CID}" python /app/healthcheck.py; then
