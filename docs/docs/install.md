@@ -65,7 +65,7 @@ volumes:
 Run `impersonate-proxy --help` to view all available parameters:
 
 ```text
-usage: impersonate-proxy [-h] [--port PORT] [--host HOST]
+usage: impersonate-proxy [-h] [--version] [--port PORT] [--host HOST]
                          [--impersonate IMPERSONATE] [--cffi-defaults |
                          --passthrough-headers] [--strip-client-leak-headers]
                          [--upstream-proxy UPSTREAM_PROXY] [--dns DNS]
@@ -78,6 +78,7 @@ usage: impersonate-proxy [-h] [--port PORT] [--host HOST]
                          [--block-host BLOCK_HOST]
                          [--raw-tunnel-host RAW_TUNNEL_HOST]
                          [--block-private-ips] [--proxy-auth PROXY_AUTH]
+                         [--proxy-auth-file PROXY_AUTH_FILE]
                          [--allow-from ALLOW_FROM] [--stats-port STATS_PORT]
                          [--stats-host STATS_HOST] [--max-threads MAX_THREADS]
                          [--log-format {text,json}] [--ca-dir CA_DIR]
@@ -87,6 +88,7 @@ HTTP/HTTPS proxy that impersonates browser TLS fingerprints
 
 options:
   -h, --help            show this help message and exit
+  --version, -V         show program's version number and exit
   --port, -p PORT       Port to listen on (default: 8899 or
                         IMPERSONATE_PROXY_PORT)
   --host, -H HOST       Host to bind to (default: 127.0.0.1 or
@@ -159,6 +161,11 @@ options:
                         user:password credentials on every request; reply 407
                         otherwise (e.g. --proxy-auth alice:s3cret or
                         IMPERSONATE_PROXY_PROXY_AUTH)
+  --proxy-auth-file PROXY_AUTH_FILE
+                        Path to a file containing user:password credential
+                        lines (blank lines and # comments ignored); reloads
+                        atomically on SIGHUP. Or
+                        IMPERSONATE_PROXY_PROXY_AUTH_FILE
   --allow-from ALLOW_FROM
                         Comma-separated client allowlist: bare IPs (matched
                         via the /24 or /64 auto-netblock, e.g. 192.168.1.7;
@@ -198,6 +205,7 @@ The two header-mode flags are mutually exclusive. The default mode is
 `IMPERSONATE_PROXY_READ_TIMEOUT`, `IMPERSONATE_PROXY_MAX_BODY_SIZE`, `IMPERSONATE_PROXY_TUNNEL_IDLE_TIMEOUT`,
 `IMPERSONATE_PROXY_BLOCK_HOST`, `IMPERSONATE_PROXY_RAW_TUNNEL_HOST`,
 `IMPERSONATE_PROXY_BLOCK_PRIVATE_IPS`, `IMPERSONATE_PROXY_PROXY_AUTH`,
+`IMPERSONATE_PROXY_PROXY_AUTH_FILE`,
 `IMPERSONATE_PROXY_ALLOW_FROM`, `IMPERSONATE_PROXY_STATS_PORT`,
 `IMPERSONATE_PROXY_STATS_HOST`, `IMPERSONATE_PROXY_MAX_THREADS`, and
 `IMPERSONATE_PROXY_LOG_FORMAT`.
@@ -235,6 +243,11 @@ impersonate-proxy --host 0.0.0.0 \
 - `--proxy-auth` checks `Proxy-Authorization: Basic` on both CONNECT and
   plain-HTTP requests in constant time; unauthorized clients receive
   `407 Proxy Authentication Required` with a `Proxy-Authenticate` challenge.
+  `--proxy-auth-file` loads multiple `user:password` credential lines from a
+  secret file (comments and blank lines ignored; passwords may contain `#` or
+  `,`) and reloads atomically on `SIGHUP`.
+  !!! tip "Avoid exposing credentials in process listings"
+      On multi-user hosts, prefer `--proxy-auth-file` (with mode `0600`) or setting `IMPERSONATE_PROXY_PROXY_AUTH` via the environment (or container secret manager) rather than passing `--proxy-auth user:password` on the command line where it is visible in `ps`.
 - `--allow-from` refuses clients outside the listed netblocks with `403`.
   !!! warning "Bare IP entries match a full `/24` or `/64`"
       A bare IP entry such as `--allow-from 192.168.1.7` matches the entire `/24` subnet (`192.168.1.0/24`) for IPv4 or `/64` prefix for IPv6. To allow only a single host, specify an explicit `/32` (IPv4) or `/128` (IPv6) CIDR (e.g. `192.168.1.7/32`).
@@ -293,6 +306,7 @@ make format          # Format code (ruff)
 make lint-fix        # Auto-fix linting and formatting issues
 make typecheck       # Run type checking (basedpyright)
 make build           # Build wheel and source distributions
+make smoke-wheel     # Build wheel and smoke-test CLI in isolated temp venv
 make bump-patch      # Bump the patch version number (e.g. 0.1.0 -> 0.1.1)
 make bump-minor      # Bump the minor version number (e.g. 0.1.0 -> 0.2.0)
 make clean           # Clean build and cache artifacts

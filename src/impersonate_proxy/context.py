@@ -1,6 +1,7 @@
 """Configuration dataclass and operational state container for impersonate-proxy."""
 
 import contextlib
+import ipaddress
 import logging
 import queue
 import ssl
@@ -19,6 +20,23 @@ if TYPE_CHECKING:
     from curl_cffi import requests as cffi_requests
 
 logger: logging.Logger = logging.getLogger("impersonate-proxy")
+
+
+def find_invalid_allow_from(entries: tuple[str, ...]) -> list[str]:
+    """Return any non-empty ``allow_from`` entries that are neither valid IPs nor CIDRs."""
+    invalid: list[str] = []
+    for raw in entries:
+        entry = raw.strip()
+        if not entry:
+            continue
+        try:
+            if "/" in entry:
+                ipaddress.ip_network(entry, strict=False)
+            else:
+                ipaddress.ip_address(entry)
+        except ValueError:
+            invalid.append(entry)
+    return invalid
 
 
 @dataclass
@@ -56,6 +74,8 @@ class ProxyConfig:
     log_format: str = "text"
     # user:password required in Proxy-Authorization: Basic (None disables auth).
     proxy_auth: str | None = None
+    # Additional user:password entries loaded from --proxy-auth-file (SIGHUP-reloadable).
+    proxy_auth_users: tuple[str, ...] = ()
     # Client allowlist entries: bare IP (auto /24|/64 netblock) or explicit CIDR.
     # Empty allows all clients.
     allow_from: tuple[str, ...] = ()
@@ -78,6 +98,13 @@ class ProxyConfig:
                 "target IPs via the system resolver before forwarding, bypassing custom --dns/DoH for "
                 "SSRF-checked direct connections to prevent split-horizon bypasses."
             )
+        if self.proxy_auth and ":" not in self.proxy_auth:
+            logger.warning("proxy_auth does not contain ':'; expected 'user:password' format for Basic auth.")
+        for entry in self.proxy_auth_users:
+            if entry and ":" not in entry:
+                logger.warning("proxy_auth_users entry does not contain ':'; expected 'user:password' format.")
+        for bad in find_invalid_allow_from(self.allow_from):
+            logger.warning("Ignoring malformed allow_from entry: %r", bad)
 
 
 class ProxyContext:
@@ -102,6 +129,8 @@ class ProxyContext:
         effective_pool_max = session_pool_max if session_pool_max is not None else self.config.session_pool_max
         self.session_pool_max: int = effective_pool_max
         self.session_pool: queue.Queue[cffi_requests.Session[Any]] = queue.Queue(maxsize=effective_pool_max)
+        self._async_pool_lock: threading.Lock = threading.Lock()
+        self._async_pool: Any = None
         self._curl_share_lock: threading.Lock = threading.Lock()
         self._curl_share: CurlShare | None = None
 
@@ -131,7 +160,13 @@ class ProxyContext:
         return type(exc).__name__
 
     def clear_session_pool(self) -> None:
-        """Close and clear all idle sessions in the pool, then release CurlShare if unused."""
+        """Close the async upstream pool, idle sync sessions, and shared CurlShare."""
+        with self._async_pool_lock:
+            pool = self._async_pool
+            self._async_pool = None
+        if pool is not None:
+            with contextlib.suppress(Exception):
+                pool.close()
         while not self.session_pool.empty():
             try:
                 sess = self.session_pool.get_nowait()

@@ -18,7 +18,7 @@ DEFAULT_HEALTHCHECK_URL = "http://edge-http.microsoft.com/captiveportal/generate
 
 
 def _target_host() -> str:
-    bind_host = os.environ.get("IMPERSONATE_PROXY_HOST", "127.0.0.1").strip()
+    bind_host = os.environ.get("IMPERSONATE_PROXY_HOST", "127.0.0.1").strip().strip("[]")
     if bind_host in ("", "0.0.0.0"):
         return "127.0.0.1"
     if bind_host == "::":

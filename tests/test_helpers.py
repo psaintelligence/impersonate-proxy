@@ -54,29 +54,50 @@ class TestSessionManagement:
         release_session(ctx, s2)
 
     def test_custom_close_releases_and_discards_session_on_close_error(self):
-        """If resp.close() raises, custom_close must still release/discard the session
-        so leased-session counters never leak and broken handles are not pooled."""
-        from unittest.mock import MagicMock, patch
+        """If raw_resp.aclose() raises, _AsyncStreamResponse.close() must still decrement
+        sessions_leased so leased-session counters never leak."""
+        import asyncio
+        import threading
+        from unittest.mock import MagicMock
 
         import pytest
 
-        from impersonate_proxy.session_pool import do_request
+        from impersonate_proxy.session_pool import _AsyncStreamResponse
 
         ctx = ProxyContext(ProxyConfig(session_pool_max=4))
-        fake_sess = MagicMock()
-        fake_resp = MagicMock()
-        fake_resp.close.side_effect = RuntimeError("close boom")
-        fake_sess.request.return_value = fake_resp
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
 
-        with patch("impersonate_proxy.session_pool.cffi_requests.Session", return_value=fake_sess):
-            resp = do_request(ctx, "GET", "http://example.com/", {}, None)
-            assert resp is fake_resp
+        def _run() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        ready.wait()
+        try:
+            fake_raw = MagicMock()
+            fake_raw.status_code = 200
+            fake_raw.headers = {}
+
+            async def _boom() -> None:
+                raise RuntimeError("close boom")
+
+            fake_raw.aclose = _boom
+            ctx.stats.record_session_leased()
+            resp = _AsyncStreamResponse(ctx, loop, fake_raw)
             assert ctx.stats._sessions_leased == 1
             with pytest.raises(RuntimeError, match="close boom"):
                 resp.close()
-        assert ctx.stats._sessions_leased == 0
-        assert ctx.session_pool.empty()
-        fake_sess.close.assert_called_once()
+            assert ctx.stats._sessions_leased == 0
+            # Calling close() a second time is idempotent.
+            resp.close()
+            assert ctx.stats._sessions_leased == 0
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            t.join(timeout=2)
+            loop.close()
 
     def test_curl_share_reused_and_recreated_after_clear(self):
         """ProxyContext shares a single CurlShare across sessions and recreates cleanly after clear."""
@@ -150,6 +171,19 @@ class TestRedactionUtilities:
         assert sanitized["X-Custom-Header"] == "value"
         assert sanitized["Authorization"] == "[redacted-sensitive]"
         assert sanitized["Cookie"] == "[redacted-sensitive]"
+
+    def test_sanitize_headers_redacts_extended_sensitive_keys(self):
+        headers = {
+            "X-Auth-Token": "tok-1",
+            "X-CSRF-Token": "csrf-1",
+            "Api-Key": "key-1",
+            "X-Access-Token": "acc-1",
+            "X-Custom-Safe": "visible",
+        }
+        sanitized = sanitize_headers(headers)
+        for key in ("X-Auth-Token", "X-CSRF-Token", "Api-Key", "X-Access-Token"):
+            assert sanitized[key] == "[redacted-sensitive]"
+        assert sanitized["X-Custom-Safe"] == "visible"
 
 
 class TestNetblockUtilities:

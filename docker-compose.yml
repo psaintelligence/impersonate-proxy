@@ -20,4 +20,11 @@ services:
       - IMPERSONATE_PROXY_CA_DIR=/certs
     volumes:
       - ca-certs:/certs
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped

@@ -52,7 +52,7 @@ A real browser is internally consistent. These must ALL agree, or it's a tell:
 ### 1. Automated tests (fast, always run)
 
 ```bash
-UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --extra dev pytest tests/test_fingerprint.py -q
+UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --group dev pytest tests/test_fingerprint.py -q
 ```
 
 Check `tests/test_fingerprint.py` — it asserts:
@@ -82,7 +82,7 @@ on every request when `--fingerprint-real` is active. The order lives on the
 
 ```bash
 # Marker-gated; hits the live network.
-UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --extra dev pytest -m live tests/test_fingerprint.py -q
+UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --group dev pytest -m live tests/test_fingerprint.py -q
 ```
 
 This starts a real proxy instance and sends requests through it:

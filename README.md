@@ -20,7 +20,7 @@ HTTP/HTTPS proxy that impersonates browser TLS fingerprints using [curl_cffi](ht
 - **Delegates** all browser TLS fingerprinting and header generation directly to `curl-impersonate` via `curl_cffi`.
 - **Overrides** curl_cffi's residual tells with a curated, platform-coherent fingerprint — full-build User-Agent, complete `Sec-CH-UA` family, and canonical HTTP/2 header order for Chrome targets, UA-only for Firefox targets — enabled by default (`--no-fingerprint-real` to disable).
 
-Pypi: [pypi.org/project/impersonate-proxy](https://pypi.org/project/impersonate-proxy/)
+PyPI: [pypi.org/project/impersonate-proxy](https://pypi.org/project/impersonate-proxy/)
 
 GHCR: [github.com/psaintelligence/impersonate-proxy/pkgs/container](https://github.com/psaintelligence/impersonate-proxy/pkgs/container/impersonate-proxy)
 
@@ -62,6 +62,28 @@ uv pip install git+https://github.com/psaintelligence/impersonate-proxy.git
 
 # Start the proxy (default: 127.0.0.1:8899)
 impersonate-proxy
+```
+
+### Using from Python (`requests` / `httpx`)
+
+```python
+import os
+import requests
+
+ca_bundle = os.path.expanduser("~/.config/impersonate-proxy/ca.crt")
+proxies = {"http": "http://127.0.0.1:8899", "https": "http://127.0.0.1:8899"}
+resp = requests.get("https://tls.browserleaks.com/json", proxies=proxies, verify=ca_bundle, timeout=15)
+print(resp.status_code, resp.json()["ja4"])
+```
+
+```python
+import os
+import httpx
+
+ca_bundle = os.path.expanduser("~/.config/impersonate-proxy/ca.crt")
+with httpx.Client(proxy="http://127.0.0.1:8899", verify=ca_bundle, timeout=15.0) as client:
+    resp = client.get("https://tls.browserleaks.com/json")
+    print(resp.status_code, resp.json()["ja4"])
 ```
 
 ---

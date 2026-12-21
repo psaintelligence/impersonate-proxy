@@ -12,11 +12,11 @@ Run `ruff` to ensure compliance with the repository's code style rules:
 UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy \
 UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy \
 UV_LINK_MODE=copy \
-uv run --extra dev ruff check src tests docker
+uv run --group dev ruff check src tests docker
 UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy \
 UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy \
 UV_LINK_MODE=copy \
-uv run --extra dev ruff format --check src tests docker
+uv run --group dev ruff format --check src tests docker
 ```
 
 To automatically fix auto-correctable issues, run:
@@ -25,11 +25,11 @@ To automatically fix auto-correctable issues, run:
 UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy \
 UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy \
 UV_LINK_MODE=copy \
-uv run --extra dev ruff check --fix src tests docker
+uv run --group dev ruff check --fix src tests docker
 UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy \
 UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy \
 UV_LINK_MODE=copy \
-uv run --extra dev ruff format src tests docker
+uv run --group dev ruff format src tests docker
 ```
 
 ---
@@ -42,7 +42,7 @@ Validate type hints and structures using `basedpyright`:
 UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy \
 UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy \
 UV_LINK_MODE=copy \
-uv run --extra dev basedpyright
+uv run --group dev basedpyright
 ```
 
 ---
@@ -55,7 +55,7 @@ Execute the test suite to ensure all unit and integration tests are passing:
 UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy \
 UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy \
 UV_LINK_MODE=copy \
-uv run --extra dev pytest
+uv run --group dev pytest
 ```
 
 ---
@@ -69,7 +69,7 @@ Test the proxy manually using `curl`:
    UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy \
    UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy \
    UV_LINK_MODE=copy \
-   uv run --extra dev impersonate-proxy --port 8899
+   uv run --group dev impersonate-proxy --port 8899
    ```
 2. In another terminal, trust the generated CA and make a request using the proxy:
    ```bash

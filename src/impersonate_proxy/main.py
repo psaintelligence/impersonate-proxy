@@ -29,14 +29,17 @@ import datetime
 import importlib.metadata
 import json
 import logging
+import math
 import os
 import queue
 import signal
 import sys
 import threading
+import time
+from collections.abc import Callable
 
-from impersonate_proxy import cert_manager
-from impersonate_proxy.context import ProxyConfig, ProxyContext
+from impersonate_proxy import __version__, cert_manager
+from impersonate_proxy.context import ProxyConfig, ProxyContext, find_invalid_allow_from
 from impersonate_proxy.server import ThreadingHTTPServer, create_handler_class
 
 logger: logging.Logger = logging.getLogger("impersonate-proxy")
@@ -98,17 +101,51 @@ def parse_entry_spec(spec: str, *, lowercase: bool = False) -> tuple[str, ...]:
     return tuple(items)
 
 
+def parse_auth_file(
+    file_path: str,
+    *,
+    warn: Callable[[str], None] | None = None,
+) -> tuple[str, ...]:
+    """Read ``user:password`` credential lines from a secret file.
+
+    Blank lines and lines whose first non-whitespace character is ``#`` are
+    ignored. Content lines are preserved verbatim (only CR/LF stripped) so
+    passwords containing ``#`` or ``,`` work intact. Emits a warning on POSIX
+    when the file is group/world-readable.
+    """
+    _warn = warn or logger.warning
+    if os.name == "posix":
+        try:
+            mode = os.stat(file_path).st_mode
+            if mode & 0o077:
+                _warn(f"proxy-auth-file {file_path!r} has overly permissive mode; recommend chmod 0600")
+        except OSError:
+            pass
+    entries: list[str] = []
+    with open(file_path, encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.rstrip("\r\n")
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            if ":" not in line:
+                _warn("Ignoring malformed line in proxy-auth-file (expected 'user:password').")
+                continue
+            entries.append(line)
+    return tuple(entries)
+
+
 def reload_access_lists(
     ctx: ProxyContext,
     *,
     block_host_spec: str | None = None,
     allow_from_spec: str | None = None,
     raw_tunnel_host_spec: str | None = None,
+    proxy_auth_file: str | None = None,
     pending_logs: list[tuple[int, str]] | None = None,
 ) -> bool:
-    """Reload ``block_hosts``, ``allow_from``, and ``raw_tunnel_hosts`` from their specs.
+    """Reload access, routing, and optional auth lists from their specs.
 
-    Atomic per-list update: if reading any ``@file`` fails, the previous list
+    Atomic per-list update: if reading any file fails, the previous list
     remains intact and ``False`` is returned. When ``pending_logs`` is supplied
     (e.g. from a POSIX signal handler), log messages are appended there instead
     of invoking ``logger`` directly so logging locks cannot deadlock.
@@ -129,7 +166,10 @@ def reload_access_lists(
             ok = False
     if allow_from_spec is not None:
         try:
-            ctx.config.allow_from = parse_entry_spec(allow_from_spec, lowercase=False)
+            new_allow = parse_entry_spec(allow_from_spec, lowercase=False)
+            ctx.config.allow_from = new_allow
+            for bad in find_invalid_allow_from(new_allow):
+                _emit(logging.WARNING, f"Ignoring malformed allow_from entry: {bad!r}")
         except OSError as e:
             _emit(logging.ERROR, f"SIGHUP reload failed for --allow-from: {e}")
             ok = False
@@ -139,18 +179,23 @@ def reload_access_lists(
         except OSError as e:
             _emit(logging.ERROR, f"SIGHUP reload failed for --raw-tunnel-host: {e}")
             ok = False
+    if proxy_auth_file is not None:
+        try:
+            ctx.config.proxy_auth_users = parse_auth_file(
+                proxy_auth_file,
+                warn=lambda msg: _emit(logging.WARNING, msg),
+            )
+        except OSError as e:
+            _emit(logging.ERROR, f"SIGHUP reload failed for --proxy-auth-file: {e}")
+            ok = False
     if ok:
         _emit(
             logging.INFO,
             f"Reloaded access/routing lists (block_hosts={len(ctx.config.block_hosts)}, "
-            f"allow_from={len(ctx.config.allow_from)}, raw_tunnel_hosts={len(ctx.config.raw_tunnel_hosts)})",
+            f"allow_from={len(ctx.config.allow_from)}, raw_tunnel_hosts={len(ctx.config.raw_tunnel_hosts)}, "
+            f"proxy_auth_users={len(ctx.config.proxy_auth_users)})",
         )
     return ok
-
-
-def _sigterm_handler(signum: int, frame: object) -> None:
-    del signum, frame
-    sys.exit(0)
 
 
 def _impersonate_error_message(target: str) -> str | None:
@@ -235,11 +280,13 @@ def run(
     dns: str | None = None,
     log_format: str = "text",
     proxy_auth: str | None = None,
+    proxy_auth_users: tuple[str, ...] = (),
     allow_from: tuple[str, ...] = (),
     stats_port: int | None = None,
     stats_host: str = "127.0.0.1",
     max_threads: int = 0,
     reload_sources: dict[str, str] | None = None,
+    shutdown_grace_seconds: float = 5.0,
     ctx: ProxyContext | None = None,
 ) -> None:
     """Run the proxy server with the given configuration until interrupted."""
@@ -265,6 +312,7 @@ def run(
         dns=dns,
         log_format=log_format,
         proxy_auth=proxy_auth,
+        proxy_auth_users=proxy_auth_users,
         allow_from=allow_from,
         max_threads=max_threads,
     )
@@ -288,7 +336,10 @@ def run(
         stats_server = start_stats_server(target_ctx, stats_host, stats_port)
 
     prev_sighup = None
-    has_sighup = hasattr(signal, "SIGHUP") and threading.current_thread() is threading.main_thread()
+    prev_sigterm = None
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    has_sighup = hasattr(signal, "SIGHUP") and is_main_thread
+    has_sigterm = hasattr(signal, "SIGTERM") and is_main_thread
     if has_sighup:
         sources = reload_sources or {}
 
@@ -298,6 +349,7 @@ def run(
                 block_host_spec=sources.get("block_host"),
                 allow_from_spec=sources.get("allow_from"),
                 raw_tunnel_host_spec=sources.get("raw_tunnel_host"),
+                proxy_auth_file=sources.get("proxy_auth_file"),
             )
 
         server.on_reload = _do_reload
@@ -307,6 +359,13 @@ def run(
             server.request_reload()
 
         prev_sighup = signal.signal(signal.SIGHUP, _sighup_handler)
+    if has_sigterm:
+
+        def _sigterm_graceful(signum: int, frame: object) -> None:
+            del signum, frame
+            server.request_shutdown()
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _sigterm_graceful)
 
     try:
         curl_cffi_version = importlib.metadata.version("curl_cffi")
@@ -324,10 +383,18 @@ def run(
     except KeyboardInterrupt:
         logger.info("Keyboard interrupt received, shutting down...")
     finally:
-        logger.info("Shutting down proxy server and clearing session pool...")
+        logger.info("Shutting down proxy server and draining active connections...")
         if has_sighup and prev_sighup is not None:
             signal.signal(signal.SIGHUP, prev_sighup)
+        if has_sigterm and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
         server.server_close()
+        deadline = time.monotonic() + max(0.0, shutdown_grace_seconds)
+        while target_ctx.stats.active_threads() > 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        remaining = target_ctx.stats.active_threads()
+        if remaining > 0:
+            logger.warning(f"Shutdown grace period elapsed with {remaining} active handler thread(s) remaining.")
         if stats_server is not None:
             stats_server.shutdown()
             stats_server.server_close()
@@ -335,8 +402,13 @@ def run(
 
 
 def main() -> None:
-    signal.signal(signal.SIGTERM, _sigterm_handler)
     parser = argparse.ArgumentParser(description="HTTP/HTTPS proxy that impersonates browser TLS fingerprints")
+    parser.add_argument(
+        "--version",
+        "-V",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     parser.add_argument(
         "--port",
         "-p",
@@ -469,6 +541,12 @@ def main() -> None:
         "(e.g. --proxy-auth alice:s3cret or IMPERSONATE_PROXY_PROXY_AUTH)",
     )
     parser.add_argument(
+        "--proxy-auth-file",
+        default=os.environ.get("IMPERSONATE_PROXY_PROXY_AUTH_FILE", "").strip() or None,
+        help="Path to a file containing user:password credential lines (blank lines and # comments ignored); "
+        "reloads atomically on SIGHUP. Or IMPERSONATE_PROXY_PROXY_AUTH_FILE",
+    )
+    parser.add_argument(
         "--allow-from",
         default=os.environ.get("IMPERSONATE_PROXY_ALLOW_FROM", ""),
         help="Comma-separated client allowlist: bare IPs (matched via the /24 or /64 "
@@ -532,6 +610,22 @@ def main() -> None:
     )
     stats_port = _resolve_env_optional_int(parser, args.stats_port, "IMPERSONATE_PROXY_STATS_PORT")
     max_threads = _resolve_env_int(parser, args.max_threads, "IMPERSONATE_PROXY_MAX_THREADS", 0)
+    if not (0 <= port <= 65535):
+        parser.error(f"Invalid port {port}: must be between 0 and 65535")
+    if stats_port is not None and not (1 <= stats_port <= 65535):
+        parser.error(f"Invalid --stats-port {stats_port}: must be between 1 and 65535")
+    if session_pool_max < 1:
+        parser.error(f"Invalid --session-pool-max {session_pool_max}: must be >= 1")
+    if not math.isfinite(connect_timeout) or connect_timeout <= 0:
+        parser.error(f"Invalid --connect-timeout {connect_timeout}: must be a finite number > 0")
+    if not math.isfinite(read_timeout) or read_timeout <= 0:
+        parser.error(f"Invalid --read-timeout {read_timeout}: must be a finite number > 0")
+    if not math.isfinite(tunnel_idle_timeout) or tunnel_idle_timeout <= 0:
+        parser.error(f"Invalid --tunnel-idle-timeout {tunnel_idle_timeout}: must be a finite number > 0")
+    if max_body_size < 0:
+        parser.error(f"Invalid --max-body-size {max_body_size}: must be >= 0")
+    if max_threads < 0:
+        parser.error(f"Invalid --max-threads {max_threads}: must be >= 0")
     header_mode = args.header_mode
     error_message = _impersonate_error_message(args.impersonate)
     if error_message:
@@ -540,16 +634,19 @@ def main() -> None:
         block_hosts = parse_entry_spec(args.block_host, lowercase=True)
         raw_tunnel_hosts = parse_entry_spec(args.raw_tunnel_host, lowercase=True)
         allow_from = parse_entry_spec(args.allow_from, lowercase=False)
+        proxy_auth_users = parse_auth_file(args.proxy_auth_file) if args.proxy_auth_file else ()
     except OSError as e:
-        parser.error(f"Could not read list file: {e}")
+        parser.error(f"Could not read list/auth file: {e}")
 
     reload_sources: dict[str, str] | None = None
-    if any("@" in s for s in (args.block_host, args.allow_from, args.raw_tunnel_host)):
+    if args.proxy_auth_file or any("@" in s for s in (args.block_host, args.allow_from, args.raw_tunnel_host)):
         reload_sources = {
             "block_host": args.block_host,
             "allow_from": args.allow_from,
             "raw_tunnel_host": args.raw_tunnel_host,
         }
+        if args.proxy_auth_file:
+            reload_sources["proxy_auth_file"] = args.proxy_auth_file
 
     configure_logging(debug=args.debug, log_format=args.log_format)
 
@@ -576,6 +673,7 @@ def main() -> None:
             dns=args.dns,
             log_format=args.log_format,
             proxy_auth=args.proxy_auth,
+            proxy_auth_users=proxy_auth_users,
             allow_from=allow_from,
             stats_port=stats_port,
             stats_host=args.stats_host,

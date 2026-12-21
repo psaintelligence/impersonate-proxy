@@ -68,6 +68,18 @@ def _load_ca_files(ctx: ProxyContext, key_path: str, cert_path: str) -> bool:
     if cert.not_valid_after_utc <= datetime.datetime.now(datetime.UTC):
         logger.warning("CA certificate on disk has expired; regenerating")
         return False
+    if os.name == "posix":
+        with contextlib.suppress(OSError):
+            if os.stat(key_path).st_mode & 0o077:
+                logger.warning(
+                    "CA private key %s has overly permissive mode; recommend chmod 0600",
+                    ctx.show_identifying(key_path),
+                )
+    if cert.not_valid_after_utc - datetime.datetime.now(datetime.UTC) < datetime.timedelta(days=30):
+        logger.warning(
+            "CA certificate expires soon (%s); consider rotating",
+            cert.not_valid_after_utc.isoformat(),
+        )
     ctx.ca_key = key
     ctx.ca_cert = cert
     return True
@@ -240,28 +252,29 @@ def _generate_and_publish_ca(ctx: ProxyContext, key_path: str, cert_path: str) -
 
 def get_cert_for_host(ctx: ProxyContext, hostname: str) -> ssl.SSLContext:
     """Get or create a cached SSL context for the given hostname (LRU with expiry)."""
+    host_key = hostname.lower().rstrip(".")
     now = time.monotonic()
     with ctx.host_cert_lock:
-        entry = ctx.host_cert_cache.get(hostname)
+        entry = ctx.host_cert_cache.get(host_key)
         if entry is not None:
             ssl_ctx, expires_at = entry
             if now < expires_at:
-                ctx.host_cert_cache.move_to_end(hostname)
-                logger.debug(f"SSLContext cache hit for: {ctx.show_identifying(hostname)}")
+                ctx.host_cert_cache.move_to_end(host_key)
+                logger.debug(f"SSLContext cache hit for: {ctx.show_identifying(host_key)}")
                 return ssl_ctx
-            del ctx.host_cert_cache[hostname]
-            logger.debug(f"SSLContext cache entry expired for: {ctx.show_identifying(hostname)}")
+            del ctx.host_cert_cache[host_key]
+            logger.debug(f"SSLContext cache entry expired for: {ctx.show_identifying(host_key)}")
         if ctx.leaf_key is None:
             ctx.leaf_key = ec.generate_private_key(ec.SECP256R1())
         key = ctx.leaf_key
 
     try:
-        san = x509.IPAddress(ipaddress.ip_address(hostname))
+        san = x509.IPAddress(ipaddress.ip_address(host_key))
     except ValueError:
-        san = x509.DNSName(hostname)
+        san = x509.DNSName(host_key)
 
-    logger.debug(f"Generating dynamic host certificate for: {ctx.show_identifying(hostname)}")
-    cn = hostname[:64] if len(hostname) > 64 else hostname
+    logger.debug(f"Generating dynamic host certificate for: {ctx.show_identifying(host_key)}")
+    cn = host_key[:64] if len(host_key) > 64 else host_key
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
     now_utc = datetime.datetime.now(datetime.UTC)
     cert = (
@@ -313,6 +326,7 @@ def get_cert_for_host(ctx: ProxyContext, hostname: str) -> ssl.SSLContext:
     )
 
     ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     # One combined PEM (cert + key) halves the temp-file roundtrip; stdlib
     # SSLContext has no in-memory cert loading, so one file is the minimum.
     pem_file = None
@@ -328,12 +342,12 @@ def get_cert_for_host(ctx: ProxyContext, hostname: str) -> ssl.SSLContext:
 
     store_now = time.monotonic()
     with ctx.host_cert_lock:
-        existing = ctx.host_cert_cache.get(hostname)
+        existing = ctx.host_cert_cache.get(host_key)
         if existing is not None and store_now < existing[1]:
-            ctx.host_cert_cache.move_to_end(hostname)
+            ctx.host_cert_cache.move_to_end(host_key)
             return existing[0]
-        ctx.host_cert_cache[hostname] = (ssl_ctx, store_now + _LEAF_CERT_CACHE_TTL)
-        ctx.host_cert_cache.move_to_end(hostname)
+        ctx.host_cert_cache[host_key] = (ssl_ctx, store_now + _LEAF_CERT_CACHE_TTL)
+        ctx.host_cert_cache.move_to_end(host_key)
         while len(ctx.host_cert_cache) > ctx.host_cert_max:
             evicted, _ = ctx.host_cert_cache.popitem(last=False)
             logger.debug(f"Evicted host from certificate cache: {ctx.show_identifying(evicted)}")

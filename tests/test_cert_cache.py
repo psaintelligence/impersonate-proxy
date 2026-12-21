@@ -242,3 +242,65 @@ class TestInitCaFailClosed:
             assert ctx.ca_cert is not None
             assert ctx.ca_cert.not_valid_after_utc > datetime.datetime.now(datetime.UTC)
             assert ctx.ca_cert.not_valid_before_utc < datetime.datetime.now(datetime.UTC)
+
+    def test_host_cert_cache_normalizes_case_and_trailing_dot(self, ctx: ProxyContext):
+        """Mixed-case and trailing-dot hostnames must share one cached TLSv1.2+ SSLContext."""
+        import ssl
+
+        from impersonate_proxy.cert_manager import get_cert_for_host, init_ca
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            init_ca(ctx, tmpdir)
+            s1 = get_cert_for_host(ctx, "Example.COM.")
+            s2 = get_cert_for_host(ctx, "example.com")
+            assert s1 is s2
+            assert s1.minimum_version == ssl.TLSVersion.TLSv1_2
+            assert list(ctx.host_cert_cache.keys()) == ["example.com"]
+
+    def test_load_ca_warns_on_permissive_key_and_expiring_cert(self, caplog):
+        """_load_ca_files warns on world/group-readable ca.key (POSIX) and soon-to-expire CA certs."""
+        import datetime
+        import logging
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            key = ec.generate_private_key(ec.SECP256R1())
+            subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Expiring CA")])
+            now = datetime.datetime.now(datetime.UTC)
+            expiring_cert = (
+                x509.CertificateBuilder()
+                .subject_name(subject)
+                .issuer_name(issuer)
+                .public_key(key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(now - datetime.timedelta(days=1))
+                .not_valid_after(now + datetime.timedelta(days=10))
+                .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+                .sign(key, hashes.SHA256())
+            )
+            key_path = os.path.join(tmpdir, "ca.key")
+            cert_path = os.path.join(tmpdir, "ca.crt")
+            with open(key_path, "wb") as f:
+                f.write(
+                    key.private_bytes(
+                        serialization.Encoding.PEM,
+                        serialization.PrivateFormat.TraditionalOpenSSL,
+                        serialization.NoEncryption(),
+                    )
+                )
+            with open(cert_path, "wb") as f:
+                f.write(expiring_cert.public_bytes(serialization.Encoding.PEM))
+            if os.name == "posix":
+                os.chmod(key_path, 0o644)
+
+            ctx = ProxyContext(ProxyConfig())
+            with caplog.at_level(logging.WARNING, logger="impersonate-proxy"):
+                assert _load_ca_files(ctx, key_path, cert_path) is True
+            messages = [r.message for r in caplog.records]
+            assert any("expires soon" in m for m in messages)
+            if os.name == "posix":
+                assert any("overly permissive mode" in m for m in messages)

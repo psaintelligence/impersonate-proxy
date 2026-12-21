@@ -56,9 +56,10 @@ For HTTPS requests, the proxy establishes a Man-in-the-Middle (MITM) state to in
 
 Under load (such as bursts of ~100 concurrent requests), initiating new `curl_cffi` sessions is resource-intensive due to easy handle allocation and TLS handshakes.
 
-- **Context Session Pool**: Each `ProxyContext` manages a queue-based `ctx.session_pool` containing reusable `curl_cffi` sessions (capped at 32 by default). Sessions are created with `discard_cookies=True`, `trust_env=False`, and a shared `CurlShare(connect=False, dns=True, ssl_session=True)` so pooled handles share DNS + TLS session resumption across threads without leaking cookies or looping through ambient proxy environment variables. Custom DNS servers or DNS-over-HTTPS (`--dns`) can be configured per instance.
-- **Upstream Keep-Alive**: Reusing sessions maintains active TCP connections to target hosts. Subsequent requests to the same target domain completely bypass DNS resolving and TCP/TLS handshake steps.
-- **Resource Leasing**: When a request starts, a session is leased from the pool. The proxy wraps the response's `close()` method so that the session is automatically returned to the pool only when the response stream has been fully consumed or closed by the client.
+- **Async `curl_multi` Upstream Pool**: Each `ProxyContext` lazily initializes a single background `asyncio` event loop hosting a shared `curl_cffi.AsyncSession` (`AsyncUpstreamPool`, sized to `--session-pool-max`, default 32). The session is created with `discard_cookies=True`, `trust_env=False`, and a shared `CurlShare(connect=False, dns=True, ssl_session=True)` for DNS and TLS session-ticket caching. Custom DNS servers or DNS-over-HTTPS (`--dns`) can be configured per instance.
+- **Upstream Keep-Alive & Multiplexing**: Unlike synchronous `Session.request(stream=True)` (which duplicates easy handles per request), `AsyncSession` uses `curl_multi` so upstream TCP connections and HTTP/2 streams are reused across concurrent streaming requests without leaking cookies or proxy environment settings. Per-request `CURLOPT_RESOLVE` SSRF pinning (`--block-private-ips`) is scoped via a `ContextVar` so concurrent requests never interfere.
+- **Resource Leasing**: When a request starts, `sessions_leased` is incremented and the streaming response is bridged to the handler thread via `_AsyncStreamResponse`. Its idempotent `close()` awaits `aclose()` on the background loop and decrements `sessions_leased` even on error.
+- **Graceful Shutdown**: On `SIGTERM` / `SIGINT`, the server stops accepting new connections and waits briefly for active handler threads to drain before closing the metrics server, `AsyncUpstreamPool`, and `CurlShare`.
 - **Handler Thread Cap**: `--max-threads N` (env `IMPERSONATE_PROXY_MAX_THREADS`, default 0 = unlimited) bounds the concurrent handler threads with a semaphore; when the cap is reached the accept loop blocks and excess connections wait in the TCP listen backlog until a slot frees.
 
 ### Keep-alive CONNECT tunnels (client side)
@@ -90,13 +91,16 @@ nor client access control. When exposing it on a broader interface
 (`--host 0.0.0.0`, Docker), two orthogonal flags keep it from acting as an
 unauthenticated open relay:
 
-- **`--proxy-auth user:password`** (env `IMPERSONATE_PROXY_PROXY_AUTH`): every
+- **`--proxy-auth user:password`** (env `IMPERSONATE_PROXY_PROXY_AUTH`) and **`--proxy-auth-file PATH`** (env `IMPERSONATE_PROXY_PROXY_AUTH_FILE`): every
   CONNECT and plain-HTTP request must carry
-  `Proxy-Authorization: Basic <token>` matching the configured credentials
-  (verified in constant time via `hmac.compare_digest`). Unauthorized clients
-  receive `407 Proxy Authentication Required` with a `Proxy-Authenticate`
-  challenge — for CONNECT this happens *before* `200 Connection established`,
-  so no tunnel is ever opened for unauthenticated clients.
+  `Proxy-Authorization: Basic <token>` matching any configured credential
+  (verified in constant time via `hmac.compare_digest` without short-circuiting).
+  `--proxy-auth-file` supports multiple `user:password` lines (blank lines and
+  `#` comments ignored; passwords may contain `#` or `,`) and reloads atomically
+  on `SIGHUP`. Unauthorized clients receive `407 Proxy Authentication Required`
+  with a `Proxy-Authenticate` challenge — for CONNECT this happens *before*
+  `200 Connection established`, so no tunnel is ever opened for unauthenticated
+  clients.
 - **`--allow-from`** (env `IMPERSONATE_PROXY_ALLOW_FROM`): a comma-separated
   client allowlist. Entries are either bare IPs — matched via the same
   `/24` (IPv4) or `/64` (IPv6) auto-netblock used in logging — or explicit CIDR
@@ -124,10 +128,12 @@ scraping is required:
 | `impersonate_proxy_requests_total{mode=...}` | counter | Client requests forwarded upstream, by mode (`plain_http`, `mitm`, `raw_tunnel`) |
 | `impersonate_proxy_upstream_failures_total` | counter | Upstream requests that failed before producing a response (surfaced to the client as 502) |
 | `impersonate_proxy_client_status_total{status_class=...}` | counter | Client-facing responses with status ≥ 400, by class (`4xx`/`5xx`) — includes early rejects (400/403/407/413) |
+| `impersonate_proxy_sessions_leased` | gauge | Upstream requests currently leased from the `curl_cffi` pool |
 | `impersonate_proxy_session_pool_high_water` | gauge | Maximum concurrently leased `curl_cffi` sessions |
 | `impersonate_proxy_active_threads` | gauge | Handler threads currently serving client connections |
 | `impersonate_proxy_request_duration_seconds` | histogram | Upstream request handling latency in seconds |
 | `impersonate_proxy_cert_cache_size` | gauge | Host SSL contexts currently cached |
+| `impersonate_proxy_ca_not_after_timestamp_seconds` | gauge | Unix expiry timestamp of the active MITM CA certificate (when initialized) |
 
 Structured JSON logs can also be enabled with `--log-format json` (`IMPERSONATE_PROXY_LOG_FORMAT=json`).
 
@@ -152,7 +158,7 @@ WAF/CDN systems such as Cloudflare, Akamai, and Imperva perform **two independen
 1. **TLS fingerprint** (JA3/JA4): based on the SSL ClientHello — cipher suites, extensions, elliptic curves, etc.
 2. **HTTP header fingerprint**: based on the presence and ordering of HTTP headers — `User-Agent`, `Accept`, `Accept-Language`, `Accept-Encoding`, `Sec-Fetch-*`, and Chrome Client Hints (`Sec-Ch-Ua-*`).
 
-`curl_cffi` handles the TLS side flawlessly by using libcurl patched with browser fingerprints. However, if you send a `curl/7.81.0` User-Agent or omit `Sec-Fetch-Dest` headers, the WAF sees a TLS handshake that says "Chrome 120" and headers that say "curl" — an immediate mismatch that triggers a block.
+`curl_cffi` handles the TLS side flawlessly by using libcurl patched with browser fingerprints. However, if you send a `curl/7.81.0` User-Agent or omit `Sec-Fetch-Dest` headers, the WAF sees a TLS handshake that says "Chrome 154" and headers that say "curl" — an immediate mismatch that triggers a block.
 
 The proxy therefore exposes **two mutually-exclusive header modes** plus an orthogonal **client-leak stripping** flag. The key insight: **curl_cffi already injects the full current browser header set** when `default_headers=True` (the project's default). The proxy's job is to *get out of curl_cffi's way* — strip client-supplied browser-shape headers that would override curl_cffi's defaults, and let curl_cffi own the rest.
 
@@ -204,7 +210,7 @@ On top of curl_cffi's TLS profile, the proxy injects a curated, *platform-cohere
 
 It also fixes **HTTP/2 header ordering**: curl_cffi's profile sends the injected client hints in non-canonical order, so the proxy passes `extra_fp={"header_order": ...}` with Chrome's canonical wire order (client-hint family grouped, `user-agent` before `accept`, then the `sec-fetch-*` cluster). Header order is enforced at the HTTP/2 frame level — the order fingerprint services actually inspect.
 
-Disable with `--no-fingerprint-real` or `IMPERSONATE_PROXY_FINGERPRINT_REAL=false`. The override is active only in `cffi-defaults` mode and only when a curated fingerprint exists for the target; unknown targets fall back to curl_cffi's untouched profile headers.
+Disable with `--no-fingerprint-real` or `IMPERSONATE_PROXY_FINGERPRINT_REAL=false`. The override is active only in `cffi-defaults` mode and only when a curated fingerprint exists for the target; unknown targets fall back to curl_cffi's untouched profile headers. On insecure plain `http://` targets, high-entropy `Sec-CH-UA-*` Client Hints (and Chrome default `Sec-CH-UA*`) are withheld to match real browser secure-context behavior.
 
 ### Choosing a mode
 

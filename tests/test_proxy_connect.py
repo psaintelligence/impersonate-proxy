@@ -517,8 +517,8 @@ class TestRawTunnel:
 
         # raw_tunnel must honor ctx.config.connect_timeout.
         ctx_t = ProxyContext(ProxyConfig(connect_timeout=4.25))
-        with patch("socket.create_connection", side_effect=OSError("boom")) as mock_conn:
-            raw_tunnel(ctx_t, socket.socket(), "example.com", 443)
+        with socket.socket() as dummy_sock, patch("socket.create_connection", side_effect=OSError("boom")) as mock_conn:
+            raw_tunnel(ctx_t, dummy_sock, "example.com", 443)
             mock_conn.assert_called_once_with(("example.com", 443), timeout=4.25)
 
         # block_hosts and block_private_ips must reject CONNECT with 403 even if listed in raw_tunnel_hosts.
@@ -549,6 +549,90 @@ class TestRawTunnel:
         finally:
             server.shutdown()
             ctx_guard.clear_session_pool()
+
+    def test_raw_tunnel_half_close_preserves_server_response(self):
+        """Client SHUT_WR half-close must propagate upstream without truncating the server's reply."""
+        import threading
+
+        upstream = socket.socket()
+        upstream.bind(("127.0.0.1", 0))
+        upstream.listen(1)
+        upstream_port = upstream.getsockname()[1]
+
+        def _server_wait_eof_then_reply() -> None:
+            conn, _ = upstream.accept()
+            try:
+                received = b""
+                while chunk := conn.recv(4096):
+                    received += chunk
+                conn.sendall(b"echo:" + received)
+            finally:
+                conn.close()
+                upstream.close()
+
+        t = threading.Thread(target=_server_wait_eof_then_reply, daemon=True)
+        t.start()
+
+        ctx = ProxyContext(ProxyConfig(raw_tunnel_hosts=("127.0.0.1",)))
+        server, proxy_url = start_proxy(ctx)
+        port = int(proxy_url.rsplit(":", 1)[1])
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+                raw.sendall(f"CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+                status, _ = _read_response(raw)
+                assert status == 200
+                raw.sendall(b"half-close-payload")
+                raw.shutdown(socket.SHUT_WR)
+                reply = b""
+                while chunk := raw.recv(4096):
+                    reply += chunk
+            t.join(timeout=5)
+            assert reply == b"echo:half-close-payload"
+        finally:
+            server.shutdown()
+            ctx.clear_session_pool()
+
+    def test_open_raw_tunnel_upstream_caps_connect_response_headers(self):
+        """_open_raw_tunnel_upstream rejects excessive headers and overlong header lines with OSError."""
+        import threading
+
+        from impersonate_proxy.server import _MAX_HEADER_LINE_LENGTH, _MAX_HEADERS, _open_raw_tunnel_upstream
+
+        def _run_fake_proxy(response_bytes: bytes) -> int:
+            srv = socket.socket()
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+
+            def _serve() -> None:
+                conn, _ = srv.accept()
+                try:
+                    conn.recv(4096)
+                    conn.sendall(response_bytes)
+                finally:
+                    conn.close()
+                    srv.close()
+
+            threading.Thread(target=_serve, daemon=True).start()
+            return port
+
+        too_many = (
+            b"HTTP/1.1 200 Connection Established\r\n"
+            + b"".join(f"X-H-{i}: v\r\n".encode() for i in range(_MAX_HEADERS + 5))
+            + b"\r\n"
+        )
+        port_many = _run_fake_proxy(too_many)
+        ctx_many = ProxyContext(ProxyConfig(upstream_proxy=f"http://127.0.0.1:{port_many}"))
+        with pytest.raises(OSError, match="too many CONNECT response headers"):
+            _open_raw_tunnel_upstream(ctx_many, "example.com", 443)
+
+        overlong = (
+            b"HTTP/1.1 200 Connection Established\r\nX-Long: " + b"a" * (_MAX_HEADER_LINE_LENGTH + 100) + b"\r\n\r\n"
+        )
+        port_long = _run_fake_proxy(overlong)
+        ctx_long = ProxyContext(ProxyConfig(upstream_proxy=f"http://127.0.0.1:{port_long}"))
+        with pytest.raises(OSError, match="header line too long"):
+            _open_raw_tunnel_upstream(ctx_long, "example.com", 443)
 
 
 class TestConnectSecurityHardening:
@@ -858,3 +942,33 @@ class TestConnectSecurityHardening:
         # 3. debug=True retains full error text for diagnostics.
         ctx.config.debug = True
         assert "secret.internal.corp" in ctx.format_error(secret_err)
+
+    @pytest.mark.parametrize(
+        "bad_request",
+        [
+            b"POST / HTTP/1.1\r\nHost: smuggle.test\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: smuggle.test\r\nTransfer-Encoding: xchunked\r\n\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: smuggle.test\r\nTransfer-Encoding: chunked\r\n\r\n0x5\r\nhello\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: smuggle.test\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: smuggle.test\r\nTransfer-Encoding: chunked\r\n\r\n5_0\r\n"
+            + b"a" * 80
+            + b"\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: smuggle.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloBAD\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: smuggle.test\r\nContent-Length : 5\r\n\r\nhello",
+            b"POST / HTTP/1.1\r\nHost: smuggle.test\r\nTransfer-Encoding : chunked\r\n\r\n0\r\n\r\n",
+            b"BAD METHOD / HTTP/1.1\r\nHost: smuggle.test\r\n\r\n",
+            b"GET / JUNK\r\nHost: smuggle.test\r\n\r\n",
+        ],
+    )
+    def test_mitm_rejects_smuggled_chunked_and_malformed_request_lines(self, mitm_proxy, bad_request: bytes):
+        """Strict RFC 9112 framing must reject ambiguous TE, non-hex chunk sizes, bad terminators,
+        header-name whitespace before colon, and invalid method/version tokens."""
+        _, proxy_url, ca_dir = mitm_proxy
+        with patch("impersonate_proxy.server.do_request", lambda *a, **k: _FakeResponse()):
+            tls = _open_tunnel(proxy_url, "smuggle.test", ca_dir)
+            try:
+                tls.sendall(bad_request)
+                status, _ = _read_response(tls)
+            finally:
+                tls.close()
+        assert status == 400

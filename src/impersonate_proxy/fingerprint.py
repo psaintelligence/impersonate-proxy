@@ -70,11 +70,16 @@ class BrowserFingerprint:
     # Browser family whose header shape this fingerprint models.
     browser: str = "chrome"
 
-    def to_headers(self) -> dict[str, str]:
-        """Return this fingerprint as a header dict, dropping empty fields."""
+    def to_headers(self, *, secure_context: bool = True) -> dict[str, str]:
+        """Return this fingerprint as a header dict, dropping empty fields.
+
+        High-entropy Client Hints (``Sec-CH-UA-*``) are only emitted in secure
+        contexts (``https://``); plain ``http://`` requests stay UA-only to
+        match real browser behavior.
+        """
         headers = {"User-Agent": self.user_agent}
-        if self.browser == "firefox":
-            # Firefox sends no client hints — UA-only curation.
+        if self.browser == "firefox" or not secure_context:
+            # Firefox sends no client hints; insecure HTTP omits Sec-CH-UA*.
             return headers
         headers.update(
             {

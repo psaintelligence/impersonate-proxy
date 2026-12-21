@@ -17,21 +17,18 @@ on:
       - "src/**"
       - ".github/workflows/docker-build.yml"
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: docker-build-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
-
 jobs:
   tag-alignment:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,92 +53,23 @@ jobs:
   project-tests:
     if: github.event_name == 'push'
     uses: ./.github/workflows/project-tests.yml
-
-  docker-smoke:
-    needs: [tag-alignment]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
     permissions:
       contents: read
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Validate build configuration
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          call: check
-
-      - name: Build image for smoke test
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          load: true
-          tags: impersonate-proxy:smoke
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Smoke test container healthcheck
-        run: |
-          CID=$(docker run -d --rm impersonate-proxy:smoke)
-          trap 'docker stop "$CID" >/dev/null 2>&1 || true' EXIT
-          for _ in $(seq 1 20); do
-            if docker exec "$CID" python /app/healthcheck.py; then
-              echo "Container healthcheck passed"
-              exit 0
-            fi
-            sleep 0.5
-          done
-          docker logs "$CID" || true
-          echo "::error::Container failed /app/healthcheck.py smoke test"
-          exit 1
-
-  docker-push:
-    needs: [project-tests, tag-alignment, docker-smoke]
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  container:
+    needs: [tag-alignment, project-tests]
+    if: always() && needs.tag-alignment.result == 'success' && (needs.project-tests.result == 'success' || needs.project-tests.result == 'skipped')
+    uses: psaintelligence/github-workflows-public/.github/workflows/container-publish.yml@b1e23c289c5910602283fec97d983607f673dd21 # v1.1.0
     permissions:
       contents: read
       packages: write
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Ensure lowercase image name
-        run: echo "IMAGE_NAME=${IMAGE_NAME,,}" >> "$GITHUB_ENV"
-
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          flavor: |
-            latest=auto
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=raw,value=dev-${{ github.sha }},enable=${{ github.ref_name == 'dev' }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
+      security-events: write
+      id-token: write
+      attestations: write
+    with:
+      image_name: impersonate-proxy
+      platforms: linux/amd64,linux/arm64
+      enable_ghcr: true
+      enable_dockerhub: false
+      test_command: ./docker/test.sh
+      require_tests: true

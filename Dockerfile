@@ -11,10 +11,13 @@ ENV UV_COMPILE_BYTECODE=1
 # Copy files required to install dependencies
 COPY pyproject.toml uv.lock README.md ./
 
+# Install runtime dependencies in a cached layer
+RUN uv sync --locked --no-dev --no-install-project
+
 # Copy source code
 COPY src/ ./src
 
-# Install dependencies and the project
+# Install the project itself
 RUN uv sync --locked --no-dev --no-editable
 
 
@@ -23,6 +26,7 @@ FROM python:3.13-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eee
 
 LABEL org.opencontainers.image.title="impersonate-proxy" \
       org.opencontainers.image.description="HTTP/HTTPS proxy that impersonates browser TLS fingerprints using curl_cffi" \
+      org.opencontainers.image.vendor="PSA Intelligence Pte Ltd" \
       org.opencontainers.image.source="https://github.com/psaintelligence/impersonate-proxy" \
       org.opencontainers.image.documentation="https://psaintelligence.github.io/impersonate-proxy/" \
       org.opencontainers.image.licenses="MIT"

@@ -90,8 +90,10 @@ class TestRenderMetrics:
         assert "impersonate_proxy_upstream_failures_total 1" in text
         assert 'impersonate_proxy_client_status_total{status_class="4xx"} 1' in text
         assert 'impersonate_proxy_client_status_total{status_class="5xx"} 1' in text
+        assert "impersonate_proxy_sessions_leased 1" in text
         assert "impersonate_proxy_session_pool_high_water 1" in text
         assert "impersonate_proxy_active_threads 1" in text
+        assert "impersonate_proxy_ca_not_after_timestamp_seconds" not in text
         assert "# TYPE impersonate_proxy_request_duration_seconds histogram" in text
         assert 'impersonate_proxy_request_duration_seconds_bucket{le="0.05"} 1' in text
         assert 'impersonate_proxy_request_duration_seconds_bucket{le="+Inf"} 1' in text
@@ -99,10 +101,19 @@ class TestRenderMetrics:
         assert "impersonate_proxy_cert_cache_size 7" in text
         assert text.endswith("\n")
 
+    def test_ca_not_after_gauge_emitted_when_present(self):
+        stats = ProxyStats()
+        text = render_metrics(stats.snapshot(0, ca_not_after_timestamp=1893456000.4))
+        assert "# TYPE impersonate_proxy_ca_not_after_timestamp_seconds gauge" in text
+        assert "impersonate_proxy_ca_not_after_timestamp_seconds 1893456000" in text
+
 
 class TestMetricsEndpoint:
-    def test_scrape_reflects_direct_counters(self):
+    def test_scrape_reflects_direct_counters(self, tmp_path):
+        from impersonate_proxy.cert_manager import init_ca
+
         ctx = ProxyContext(ProxyConfig())
+        init_ca(ctx, str(tmp_path))
         port = _get_free_port()
         stats_server = start_stats_server(ctx, "127.0.0.1", port)
         _wait_ready(port)
@@ -114,6 +125,8 @@ class TestMetricsEndpoint:
             assert "text/plain" in resp.headers["Content-Type"]
             assert 'impersonate_proxy_requests_total{mode="mitm"} 1' in resp.text
             assert 'impersonate_proxy_client_status_total{status_class="4xx"} 1' in resp.text
+            assert "impersonate_proxy_sessions_leased 0" in resp.text
+            assert "impersonate_proxy_ca_not_after_timestamp_seconds " in resp.text
 
             other = requests.get(f"http://127.0.0.1:{port}/other", timeout=5)
             assert other.status_code == 404

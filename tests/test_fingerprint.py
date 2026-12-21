@@ -212,6 +212,13 @@ class TestFingerprintCoherence:
         headers = fp.to_headers()
         assert "Sec-CH-UA-Model" not in headers  # desktop Chrome sends empty model
 
+    def test_insecure_http_context_is_ua_only(self):
+        fp = fingerprint_for("chrome154")
+        assert fp is not None
+        headers = fp.to_headers(secure_context=False)
+        assert set(headers) == {"User-Agent"}
+        assert "sec-ch-ua" not in {k.lower() for k in headers}
+
     def test_header_order_canonical(self):
         fp = fingerprint_for("chrome154")
         assert fp is not None

@@ -36,6 +36,8 @@ class MetricsSnapshot:
     duration_count: int
     duration_sum: float
     cert_cache_size: int
+    sessions_leased: int = 0
+    ca_not_after_timestamp: float | None = None
 
 
 class ProxyStats:
@@ -92,6 +94,11 @@ class ProxyStats:
         with self._lock:
             self._active_threads = max(0, self._active_threads - 1)
 
+    def active_threads(self) -> int:
+        """Return the current number of active handler threads."""
+        with self._lock:
+            return self._active_threads
+
     def record_request_duration(self, duration_seconds: float) -> None:
         """Observe one upstream request duration in seconds."""
         elapsed = max(0.0, duration_seconds)
@@ -102,8 +109,8 @@ class ProxyStats:
                 if elapsed <= bound:
                     self._duration_buckets[i] += 1
 
-    def snapshot(self, cert_cache_size: int) -> MetricsSnapshot:
-        """Return a consistent copy of all counters plus the given gauge."""
+    def snapshot(self, cert_cache_size: int, *, ca_not_after_timestamp: float | None = None) -> MetricsSnapshot:
+        """Return a consistent copy of all counters plus the given gauges."""
         with self._lock:
             return MetricsSnapshot(
                 requests=dict(self._requests),
@@ -115,6 +122,8 @@ class ProxyStats:
                 duration_count=self._duration_count,
                 duration_sum=self._duration_sum,
                 cert_cache_size=cert_cache_size,
+                sessions_leased=self._sessions_leased,
+                ca_not_after_timestamp=ca_not_after_timestamp,
             )
 
 
@@ -141,6 +150,9 @@ def render_metrics(snapshot: MetricsSnapshot) -> str:
         )
     lines.extend(
         [
+            "# HELP impersonate_proxy_sessions_leased Number of upstream sessions currently leased.",
+            "# TYPE impersonate_proxy_sessions_leased gauge",
+            f"impersonate_proxy_sessions_leased {snapshot.sessions_leased}",
             "# HELP impersonate_proxy_session_pool_high_water Maximum concurrently leased curl_cffi sessions.",
             "# TYPE impersonate_proxy_session_pool_high_water gauge",
             f"impersonate_proxy_session_pool_high_water {snapshot.pool_high_water}",
@@ -163,11 +175,20 @@ def render_metrics(snapshot: MetricsSnapshot) -> str:
             f"impersonate_proxy_cert_cache_size {snapshot.cert_cache_size}",
         ]
     )
+    if snapshot.ca_not_after_timestamp is not None:
+        lines.extend(
+            [
+                "# HELP impersonate_proxy_ca_not_after_timestamp_seconds Unix timestamp when the active MITM CA certificate expires.",
+                "# TYPE impersonate_proxy_ca_not_after_timestamp_seconds gauge",
+                f"impersonate_proxy_ca_not_after_timestamp_seconds {snapshot.ca_not_after_timestamp:.0f}",
+            ]
+        )
     return "\n".join(lines) + "\n"
 
 
 class _ThreadingMetricsServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
+    request_queue_size = 64
 
     def __init__(
         self,
@@ -224,7 +245,8 @@ def start_stats_server(ctx: "ProxyContext", host: str, port: int, *, max_threads
                 return
             with ctx.host_cert_lock:
                 cert_cache_size = len(ctx.host_cert_cache)
-            body = render_metrics(ctx.stats.snapshot(cert_cache_size)).encode()
+            ca_not_after = ctx.ca_cert.not_valid_after_utc.timestamp() if ctx.ca_cert is not None else None
+            body = render_metrics(ctx.stats.snapshot(cert_cache_size, ca_not_after_timestamp=ca_not_after)).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))

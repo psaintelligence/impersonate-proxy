@@ -17,17 +17,14 @@ import urllib.parse
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
-from typing import IO, TYPE_CHECKING, Any
+from typing import IO, Any
 
 from curl_cffi import CurlError
 
 from impersonate_proxy.cert_manager import get_cert_for_host
 from impersonate_proxy.context import ProxyContext
 from impersonate_proxy.header_filter import sanitize_headers
-from impersonate_proxy.session_pool import do_request
-
-if TYPE_CHECKING:
-    from curl_cffi import requests as cffi_requests
+from impersonate_proxy.session_pool import UpstreamResponse, do_request
 
 CHUNK_SIZE: int = 65536
 # Safety cap on requests served per CONNECT tunnel (not a browser-relevant limit;
@@ -36,6 +33,9 @@ MAX_TUNNEL_REQUESTS: int = 1000
 _MAX_HEADER_LINE_LENGTH: int = 8192
 _MAX_HEADERS: int = 128
 _MAX_TRAILERS: int = 64
+_HTTP_TOKEN_RE: re.Pattern[str] = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_HTTP_VERSION_RE: re.Pattern[str] = re.compile(r"^HTTP/[0-9]+\.[0-9]+$", re.IGNORECASE)
+_CHUNK_SIZE_RE: re.Pattern[bytes] = re.compile(rb"^[0-9A-Fa-f]+$")
 _HOSTNAME_LABEL_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _FORBIDDEN_CONNECT_HOST_CHARS: frozenset[str] = frozenset(" \t\r\n@/?#\\[]%;,")
 # Hop-by-hop headers are consumed by the connection itself and must never be
@@ -218,18 +218,27 @@ def is_client_allowed(ctx: ProxyContext, client_ip: str) -> bool:
 def proxy_auth_ok(ctx: ProxyContext, auth_header: str | None) -> bool:
     """Return True when the client's Proxy-Authorization header is acceptable.
 
-    ``ProxyConfig.proxy_auth`` holds ``user:password`` credentials; the expected
-    ``Basic`` token is derived from it and compared in constant time. When no
-    credentials are configured, every request passes.
+    Accepts credentials from ``ProxyConfig.proxy_auth`` and/or
+    ``ProxyConfig.proxy_auth_users`` (loaded from ``--proxy-auth-file``). Every
+    configured ``Basic`` token is compared in constant time without short-circuit
+    early returns. When no credentials are configured, every request passes.
     """
-    credentials = ctx.config.proxy_auth
-    if not credentials:
+    candidates: list[str] = []
+    if ctx.config.proxy_auth:
+        candidates.append(ctx.config.proxy_auth)
+    candidates.extend(entry for entry in ctx.config.proxy_auth_users if entry)
+    if not candidates:
         return True
     scheme, _, token = (auth_header or "").partition(" ")
     if scheme.strip().lower() != "basic":
         return False
-    expected = base64.b64encode(credentials.encode()).decode()
-    return hmac.compare_digest(token.strip(), expected)
+    presented = token.strip()
+    matched = False
+    for creds in candidates:
+        expected = base64.b64encode(creds.encode()).decode()
+        if hmac.compare_digest(presented, expected):
+            matched = True
+    return matched
 
 
 def _get_header_ci(headers: Mapping[str, str], name: str) -> str | None:
@@ -347,7 +356,8 @@ def _read_request_body(
     if te and cl:
         raise ValueError("conflicting Transfer-Encoding and Content-Length headers")
     if te:
-        if "chunked" not in te.lower():
+        te_tokens = [t.strip().lower() for t in te.split(",") if t.strip()]
+        if te_tokens != ["chunked"]:
             raise ValueError(f"unsupported Transfer-Encoding: {te[:64]}")
         if on_continue is not None:
             on_continue()
@@ -359,12 +369,10 @@ def _read_request_body(
                 raise ConnectionError("client closed during chunked body")
             if len(size_line) > _MAX_HEADER_LINE_LENGTH and not size_line.endswith(b"\n"):
                 raise ValueError("chunk size line too long")
-            try:
-                size = int(size_line.split(b";", 1)[0].strip() or b"", 16)
-            except ValueError as e:
-                raise ValueError("malformed chunked body") from e
-            if size < 0:
-                raise ValueError("negative chunk size")
+            raw_size = size_line.split(b";", 1)[0].strip()
+            if not _CHUNK_SIZE_RE.match(raw_size):
+                raise ValueError("malformed chunked body")
+            size = int(raw_size, 16)
             if size == 0:
                 trailer_count = 0
                 while True:  # consume optional trailers up to the blank line
@@ -384,7 +392,11 @@ def _read_request_body(
             if len(data) < size:
                 raise ConnectionError("client closed during chunked body")
             chunks.append(data)
-            rfile.readline(_MAX_HEADER_LINE_LENGTH + 1)  # CRLF after each chunk's data
+            term = rfile.readline(_MAX_HEADER_LINE_LENGTH + 1)  # CRLF after each chunk's data
+            if not term:
+                raise ConnectionError("client closed during chunked body")
+            if term not in (b"\r\n", b"\n"):
+                raise ValueError("malformed chunk terminator")
 
     if not cl:
         return None
@@ -418,16 +430,12 @@ def _wants_keep_alive(headers: dict[str, str], version: str) -> bool:
     return "keep-alive" in tokens
 
 
-def _iter_content_bytes(resp: "cffi_requests.Response") -> Iterator[bytes]:
-    """Return an upstream response's body as an iterator of byte chunks.
-
-    curl_cffi leaves ``iter_content``'s parameters and yielded type unannotated
-    upstream, so the iterator must be pinned at this single boundary.
-    """
-    return resp.iter_content()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+def _iter_content_bytes(resp: UpstreamResponse) -> Iterator[bytes]:
+    """Return an upstream response's body as an iterator of byte chunks."""
+    return resp.iter_content()
 
 
-def _iter_response_headers(resp: "cffi_requests.Response") -> list[tuple[str, str | None]]:
+def _iter_response_headers(resp: UpstreamResponse) -> list[tuple[str, str | None]]:
     """Return all upstream response headers, preserving repeated keys like Set-Cookie.
 
     ``curl_cffi``'s ``Headers.items()`` comma-joins repeated headers (which
@@ -525,10 +533,16 @@ def _open_raw_tunnel_upstream(
             if len(parts) < 2 or parts[1] != "200":
                 detail = status_line.decode("latin-1", errors="replace").strip()
                 raise OSError(f"Upstream proxy rejected CONNECT: {detail}")
+            header_count = 0
             while True:
-                hline = rfile.readline(8193)
+                hline = rfile.readline(_MAX_HEADER_LINE_LENGTH + 1)
                 if hline in (b"\r\n", b"\n", b""):
                     break
+                if len(hline) > _MAX_HEADER_LINE_LENGTH and not hline.endswith(b"\n"):
+                    raise OSError("Upstream proxy CONNECT response header line too long")
+                header_count += 1
+                if header_count > _MAX_HEADERS:
+                    raise OSError("Upstream proxy returned too many CONNECT response headers")
         return sock
     except Exception:
         with contextlib.suppress(Exception):
@@ -554,23 +568,26 @@ def raw_tunnel(
             )
             return
     ctx.stats.record_request("raw_tunnel")
+    active_readers: list[socket.socket] = [client_sock, upstream]
     try:
-        while True:
-            if isinstance(upstream, ssl.SSLSocket) and upstream.pending() > 0:
+        while active_readers:
+            if upstream in active_readers and isinstance(upstream, ssl.SSLSocket) and upstream.pending() > 0:
                 readable: list[socket.socket] = [upstream]
             else:
-                readable, _, _ = select.select([client_sock, upstream], [], [], ctx.config.tunnel_idle_timeout)
+                readable, _, _ = select.select(active_readers, [], [], ctx.config.tunnel_idle_timeout)
             if not readable:
                 logger.debug("Raw tunnel idle timeout reached; closing tunnel")
                 break
             for sock in readable:
+                peer = upstream if sock is client_sock else client_sock
                 data = sock.recv(CHUNK_SIZE)
                 if not data:
-                    raise ConnectionError("closed")
-                if sock is client_sock:
-                    upstream.sendall(data)
-                else:
-                    client_sock.sendall(data)
+                    active_readers.remove(sock)
+                    # Propagate TCP half-close so the peer can finish sending its response.
+                    with contextlib.suppress(OSError):
+                        peer.shutdown(socket.SHUT_WR)
+                    continue
+                peer.sendall(data)
     except Exception as e:
         logger.debug(f"Raw tunnel ended: {type(e).__name__}: {e}")
     finally:
@@ -598,6 +615,7 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
 
     def _reject_client(self, code: int, reason: str) -> None:
         """Send an error response to the client, close the connection, and record it."""
+        self.ctx.stats.record_status(code)
         if code == 407:
             self.send_response(code, reason)
             self.send_header("Proxy-Authenticate", 'Basic realm="impersonate-proxy"')
@@ -606,7 +624,6 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
         else:
             self.send_error(code, reason)
         self.close_connection = True
-        self.ctx.stats.record_status(code)
 
     def do_CONNECT(self) -> None:
         client_ip = self.client_address[0]
@@ -783,6 +800,10 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
         method = parts[0]
         path = parts[1]
         version = parts[2] if len(parts) > 2 else "HTTP/1.0"
+        if not _HTTP_TOKEN_RE.match(method):
+            raise ValueError("invalid HTTP method")
+        if not _HTTP_VERSION_RE.match(version):
+            raise ValueError("invalid HTTP version")
         if not (path.startswith("/") or (path == "*" and method.upper() == "OPTIONS")):
             raise ValueError(f"invalid request target: {path[:64]}")
 
@@ -798,6 +819,8 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
             if len(raw_pairs) >= _MAX_HEADERS:
                 raise ValueError("too many headers")
             k, v = hline.decode("latin-1").split(":", 1)
+            if not _HTTP_TOKEN_RE.match(k):
+                raise ValueError("malformed header name")
             raw_pairs.append((k, v))
 
         headers = _collect_headers(raw_pairs)
@@ -814,13 +837,11 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
 
     def _write_mitm_error(self, wfile: IO[bytes], code: int, reason: str) -> None:
         """Write a minimal error response inside the decrypted tunnel (closes the tunnel)."""
+        self.ctx.stats.record_status(code)
         wfile.write(f"HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
         wfile.flush()
-        self.ctx.stats.record_status(code)
 
-    def _write_mitm_response(
-        self, wfile: IO[bytes], method: str, resp: "cffi_requests.Response", keep_alive: bool
-    ) -> None:
+    def _write_mitm_response(self, wfile: IO[bytes], method: str, resp: UpstreamResponse, keep_alive: bool) -> None:
         """Write an upstream response to the MITM client (bodyless or chunked HTTP/1.1)."""
         status_code = resp.status_code
         reason = http.client.responses.get(status_code, "Unknown")
@@ -894,8 +915,8 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
             wfile.flush()
             return None
         try:
-            self._write_mitm_response(wfile, method, r, keep_alive)
             self.ctx.stats.record_status(r.status_code)
+            self._write_mitm_response(wfile, method, r, keep_alive)
             if (r.status_code >= 400 or self.ctx.config.debug) and not self.ctx.config.quiet:
                 logger.info(f"CONNECT-MITM {method} {self.ctx.show_identifying(url)} -> {r.status_code}")
             return r.status_code
@@ -948,6 +969,26 @@ class ProxyRequestHandler(BaseHTTPRequestHandler):
             url = f"{scheme}{url[len(scheme) :]}"
 
         host = parsed.hostname
+        if any(ord(c) < 0x20 or ord(c) >= 0x7F or c == "\\" for c in parsed.netloc):
+            logger.warning(f"HTTP Proxy invalid authority: {self.ctx.show_identifying(url)}")
+            self._reject_client(400, "Bad Request")
+            return
+        try:
+            port = parsed.port
+        except ValueError:
+            logger.warning(f"HTTP Proxy invalid port: {self.ctx.show_identifying(url)}")
+            self._reject_client(400, "Bad Request")
+            return
+        if port is not None and not (1 <= port <= 65535):
+            logger.warning(f"HTTP Proxy out-of-range port: {self.ctx.show_identifying(url)}")
+            self._reject_client(400, "Bad Request")
+            return
+        host_port_part = parsed.netloc.rpartition("@")[2]
+        bracketed = host_port_part.startswith("[")
+        if not _is_valid_connect_host(host, bracketed=bracketed):
+            logger.warning(f"HTTP Proxy invalid host: {self.ctx.show_identifying(url)}")
+            self._reject_client(400, "Bad Request")
+            return
         if is_host_blocked(self.ctx, host):
             logger.warning(f"HTTP Proxy request to blocked host: {self.ctx.show_identifying(host)}")
             self._reject_client(403, "Forbidden host")
@@ -1081,6 +1122,7 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     """
 
     daemon_threads = True
+    request_queue_size = 128
 
     def __init__(
         self, server_address: tuple[str, int], RequestHandlerClass: type[BaseHTTPRequestHandler], ctx: ProxyContext
@@ -1089,6 +1131,7 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         self.bind_host: str = server_address[0]
         self.pending_logs: list[tuple[int, str]] = []
         self._reload_requested: bool = False
+        self._shutdown_requested: bool = False
         self.on_reload: Callable[[], None] | None = None
         self._thread_slots: threading.BoundedSemaphore | None = (
             threading.BoundedSemaphore(ctx.config.max_threads) if ctx.config.max_threads > 0 else None
@@ -1104,8 +1147,15 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         """Mark a deferred access-list reload to run in ``service_actions()`` (signal-safe)."""
         self._reload_requested = True
 
+    def request_shutdown(self) -> None:
+        """Schedule a graceful ``shutdown()`` from ``service_actions()`` (signal-safe)."""
+        self._shutdown_requested = True
+
     def service_actions(self) -> None:
-        """Run deferred reloads and emit any log messages queued by POSIX signal handlers."""
+        """Run deferred reloads, graceful shutdown, and queued signal-handler logs."""
+        if self._shutdown_requested:
+            self._shutdown_requested = False
+            threading.Thread(target=self.shutdown, daemon=True).start()
         if self._reload_requested:
             self._reload_requested = False
             if self.on_reload is not None:

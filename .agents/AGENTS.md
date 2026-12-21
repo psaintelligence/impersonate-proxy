@@ -77,12 +77,12 @@ These represent specialized instructions to guide your implementation:
 2. **Consult Rules & Skills**: Follow [dev-directory.md](rules/dev-directory.md) and [environment.md](rules/environment.md). Check corresponding skill guidelines in the `skills/` folder if you are modifying core architecture, complex Python constructs, or security-sensitive code.
 3. **Execute & Test**: Make edits, and run the test suite via `make test` or the isolated environment variables pattern detailed in [uv-commands.md](workflows/uv-commands.md):
    ```bash
-   UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --extra dev pytest
+   UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --group dev pytest
    ```
 4. **Lint, Format & Typecheck**: Check code compliance, formatting, and strict types via `make lint`, `make typecheck`, or:
    ```bash
-   UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --extra dev ruff check src tests docker
-   UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --extra dev ruff format --check src tests docker
-   UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --extra dev basedpyright
+   UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --group dev ruff check src tests docker
+   UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --group dev ruff format --check src tests docker
+   UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --group dev basedpyright
    ```
 5. **Verify**: Follow the [post-implementation-verification.md](workflows/post-implementation-verification.md) steps (and [fingerprint-verification.md](workflows/fingerprint-verification.md) for `curl_cffi`/fingerprint changes) before submitting code changes.

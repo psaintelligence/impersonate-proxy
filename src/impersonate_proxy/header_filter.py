@@ -11,6 +11,13 @@ _SENSITIVE_HEADERS: set[str] = {
     "set-cookie",
     "token",
     "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-csrf-token",
+    "x-xsrf-token",
+    "x-access-token",
+    "x-session-token",
+    "x-secret-key",
 }
 
 _CLIENT_LEAK_HEADERS: set[str] = {

@@ -6,7 +6,7 @@
 	test test-verbose test-live test-extended benchmark \
 	lint format lint-fix typecheck \
 	docs-sync docs-build docs-serve \
-	build bump-patch bump-minor clean
+	build smoke-wheel bump-patch bump-minor clean
 
 .DEFAULT_GOAL := help
 
@@ -45,6 +45,7 @@ help:
 	@echo ""
 	@echo "Build & Release:"
 	@echo "  make build         - Build wheel and source distributions"
+	@echo "  make smoke-wheel   - Build wheel and smoke-test CLI in isolated temp venv"
 	@echo "  make bump-patch    - Bump the patch version number (e.g. 0.1.0 -> 0.1.1)"
 	@echo "  make bump-minor    - Bump the minor version number (e.g. 0.1.0 -> 0.2.0)"
 	@echo "  make clean         - Clean build and cache artifacts"
@@ -60,11 +61,11 @@ setup:
 	@echo "Initializing isolated virtual environment..."
 	$(UV) venv --clear $(VENV)
 	@echo "Syncing dependencies..."
-	$(UV) sync --extra dev
+	$(UV) sync --group dev
 
 # Sync Python dependencies
 sync:
-	$(UV) sync --extra dev
+	$(UV) sync --group dev
 
 # Run the app
 run:
@@ -77,23 +78,23 @@ run:
 
 # Run tests
 test:
-	$(UV) run --extra dev pytest
+	$(UV) run --group dev pytest
 
 # Run tests with verbose output
 test-verbose:
-	$(UV) run --extra dev pytest -v
+	$(UV) run --group dev pytest -v
 
 # Run basic live tests (hit real URLs)
 test-live:
-	$(UV) run --extra dev pytest -m live -v
+	$(UV) run --group dev pytest -m live -v
 
 # Run extended fingerprint/bot-detection live tests
 test-extended:
-	$(UV) run --extra dev pytest -m live_extended -v
+	$(UV) run --group dev pytest -m live_extended -v
 
 # Run concurrency performance benchmark
 benchmark:
-	$(UV) run python tests/benchmark.py
+	$(UV) run --group dev python tests/benchmark.py
 
 
 # =============================================================================
@@ -102,20 +103,21 @@ benchmark:
 
 # Run linting checks
 lint:
-	$(UV) run --extra dev ruff check src tests docker
+	$(UV) run --group dev ruff check src tests docker
+	$(UV) run --group dev ruff format --check src tests docker
 
 # Format code
 format:
-	$(UV) run --extra dev ruff format src tests docker
+	$(UV) run --group dev ruff format src tests docker
 
 # Auto-fix linting and formatting issues
 lint-fix:
-	$(UV) run --extra dev ruff check --fix src tests docker
-	$(UV) run --extra dev ruff format src tests docker
+	$(UV) run --group dev ruff check --fix src tests docker
+	$(UV) run --group dev ruff format src tests docker
 
 # Run type checking
 typecheck:
-	$(UV) run --extra dev basedpyright
+	$(UV) run --group dev basedpyright
 
 
 # =============================================================================
@@ -142,6 +144,16 @@ docs-serve:
 # Build distribution packages
 build:
 	$(UV) build
+
+# Build wheel and verify CLI entrypoint in a disposable isolated venv
+smoke-wheel:
+	@TMP_DIR=$$(mktemp -d /tmp/impersonate-proxy-smoke-XXXXXX) && \
+		trap 'rm -rf "$$TMP_DIR"' EXIT && \
+		$(UV) build --wheel --out-dir "$$TMP_DIR/dist" && \
+		UV_CACHE_DIR=$(CACHE) UV_LINK_MODE=copy uv venv "$$TMP_DIR/venv" && \
+		UV_CACHE_DIR=$(CACHE) UV_LINK_MODE=copy uv pip install --python "$$TMP_DIR/venv/bin/python" "$$TMP_DIR/dist"/*.whl && \
+		"$$TMP_DIR/venv/bin/impersonate-proxy" --version && \
+		"$$TMP_DIR/venv/bin/impersonate-proxy" --help >/dev/null
 
 # Bump the patch version number (e.g. 0.1.0 -> 0.1.1)
 bump-patch:

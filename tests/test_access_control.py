@@ -44,6 +44,43 @@ class TestProxyAuthUnit:
         assert proxy_auth_ok(ctx, "Bearer x") is False
         assert proxy_auth_ok(ctx, "") is False
 
+    def test_multi_user_proxy_auth_users_and_auth_file(self, tmp_path, caplog):
+        """proxy_auth_users accepts multiple credentials, preserves '#' and ',' in passwords,
+        warns on permissive POSIX modes, and reloads atomically on SIGHUP."""
+        import logging
+        import os
+
+        from impersonate_proxy.main import parse_auth_file, reload_access_lists
+
+        auth_file = tmp_path / "users.txt"
+        auth_file.write_text("# comment\n\nalice:p@ss#1,2\nbob:hunter2\nmalformed_no_colon\n", encoding="utf-8")
+        if os.name == "posix":
+            os.chmod(auth_file, 0o644)
+
+        with caplog.at_level(logging.WARNING, logger="impersonate-proxy"):
+            users = parse_auth_file(str(auth_file))
+        assert users == ("alice:p@ss#1,2", "bob:hunter2")
+        assert any("malformed line" in r.message for r in caplog.records)
+        if os.name == "posix":
+            assert any("overly permissive mode" in r.message for r in caplog.records)
+
+        ctx = ProxyContext(ProxyConfig(proxy_auth_users=users))
+        tok_alice = base64.b64encode(b"alice:p@ss#1,2").decode()
+        tok_bob = base64.b64encode(b"bob:hunter2").decode()
+        tok_other = base64.b64encode(b"eve:nope").decode()
+        assert proxy_auth_ok(ctx, f"Basic {tok_alice}") is True
+        assert proxy_auth_ok(ctx, f"Basic {tok_bob}") is True
+        assert proxy_auth_ok(ctx, f"Basic {tok_other}") is False
+
+        # Live reload rotates credentials; missing file keeps existing users intact.
+        auth_file.write_text("carol:newpass\n", encoding="utf-8")
+        assert reload_access_lists(ctx, proxy_auth_file=str(auth_file)) is True
+        tok_carol = base64.b64encode(b"carol:newpass").decode()
+        assert proxy_auth_ok(ctx, f"Basic {tok_carol}") is True
+        assert proxy_auth_ok(ctx, f"Basic {tok_alice}") is False
+        assert reload_access_lists(ctx, proxy_auth_file=str(tmp_path / "missing.txt")) is False
+        assert proxy_auth_ok(ctx, f"Basic {tok_carol}") is True
+
 
 class TestProxyAuthPlainHTTP:
     @pytest.fixture()
@@ -259,12 +296,16 @@ class TestBlockPrivateIPs:
             assert ips == ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]
 
     def test_block_private_ips_pins_curl_opt_resolve_and_restores_session(self):
-        """do_request with resolve_ips must set CurlOpt.RESOLVE during the call and restore afterwards."""
-        from unittest.mock import MagicMock
+        """AsyncUpstreamPool pins CurlOpt.RESOLVE via ContextVar during the call and resets afterwards."""
+        import asyncio
 
         from curl_cffi import CurlOpt
 
-        from impersonate_proxy.session_pool import _build_resolve_entries, do_request
+        from impersonate_proxy.session_pool import (
+            AsyncUpstreamPool,
+            _build_resolve_entries,
+            _ImpersonateAsyncSession,
+        )
 
         assert _build_resolve_entries("https://example.com/p", ["93.184.216.34"]) == [
             "-example.com:443",
@@ -278,21 +319,41 @@ class TestBlockPrivateIPs:
         assert _build_resolve_entries("https://93.184.216.34/p", ["93.184.216.34"]) is None
 
         ctx = ProxyContext(ProxyConfig(block_private_ips=True))
-        mock_sess = MagicMock()
-        mock_sess.curl_options = {}
-        seen_resolve: list[object] = []
+        seen_resolve: list[dict[object, object]] = []
 
-        def fake_request(**kwargs):
-            seen_resolve.append(dict(mock_sess.curl_options))
-            return _FakeResponse()
+        class _FakeSession:
+            def __init__(self) -> None:
+                self._base_curl_options: dict[object, object] = {}
 
-        mock_sess.request.side_effect = fake_request
-        with patch("impersonate_proxy.session_pool.get_session", return_value=mock_sess):
-            resp = do_request(ctx, "GET", "https://example.com/a", {}, None, resolve_ips=["93.184.216.34"])
-            assert resp is not None
-        assert seen_resolve == [{CurlOpt.RESOLVE: ["-example.com:443", "+example.com:443:93.184.216.34"]}]
-        # Session curl_options must be restored after the call so pooled sessions stay clean.
-        assert mock_sess.curl_options == {}
+            curl_options = _ImpersonateAsyncSession.curl_options
+
+            async def request(self, **kwargs):
+                del kwargs
+                seen_resolve.append(dict(self.curl_options))
+                return _FakeResponse()
+
+            async def close(self) -> None:
+                pass
+
+        pool = AsyncUpstreamPool(ctx)
+        fake_sess = _FakeSession()
+        try:
+            with patch.object(pool, "_ensure_session", return_value=fake_sess):
+                entries = _build_resolve_entries("https://example.com/a", ["93.184.216.34"])
+                asyncio.run_coroutine_threadsafe(
+                    pool._do_async_request({"method": "GET", "url": "https://example.com/a"}, entries),
+                    pool._loop,
+                ).result(timeout=5)
+                assert seen_resolve == [{CurlOpt.RESOLVE: ["-example.com:443", "+example.com:443:93.184.216.34"]}]
+                # Subsequent unpinned call sees empty curl_options (ContextVar reset).
+                asyncio.run_coroutine_threadsafe(
+                    pool._do_async_request({"method": "GET", "url": "https://example.com/b"}, None),
+                    pool._loop,
+                ).result(timeout=5)
+                assert seen_resolve[-1] == {}
+        finally:
+            pool.close()
+            ctx.clear_session_pool()
 
     def test_block_private_ips_raw_tunnel_connects_directly_to_pinned_ip(self):
         """Raw tunnel with --block-private-ips must connect to the validated IP, not re-resolve host."""

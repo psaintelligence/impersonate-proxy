@@ -29,6 +29,7 @@ _DEFAULT_RUN_CALL: dict[str, object] = {
     "dns": None,
     "log_format": "text",
     "proxy_auth": None,
+    "proxy_auth_users": (),
     "allow_from": (),
     "stats_port": None,
     "stats_host": "127.0.0.1",
@@ -87,6 +88,7 @@ def test_config_env_vars():
             dns=None,
             log_format="text",
             proxy_auth=None,
+            proxy_auth_users=(),
             allow_from=(),
             stats_port=None,
             stats_host="127.0.0.1",
@@ -139,6 +141,7 @@ def test_config_cli_args():
             dns=None,
             log_format="text",
             proxy_auth=None,
+            proxy_auth_users=(),
             allow_from=(),
             stats_port=None,
             stats_host="127.0.0.1",
@@ -200,6 +203,7 @@ def test_config_cli_overrides_env():
             dns=None,
             log_format="text",
             proxy_auth=None,
+            proxy_auth_users=(),
             allow_from=(),
             stats_port=None,
             stats_host="127.0.0.1",
@@ -865,3 +869,121 @@ def test_release_session_handles_full_pool_race():
     release_session(ctx, s2, healthy=True)
     s1.close.assert_not_called()
     s2.close.assert_called_once()
+
+
+@pytest.mark.parametrize("flag", ["--version", "-V"])
+def test_cli_version_flag(flag: str, capsys):
+    """CLI --version / -V prints the package version and exits 0."""
+    from impersonate_proxy import __version__
+
+    with (
+        patch("sys.argv", ["impersonate-proxy", flag]),
+        pytest.raises(SystemExit) as exc,
+    ):
+        impersonate_proxy.main()
+    assert exc.value.code == 0
+    assert __version__ in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ["--port", "70000"],
+        ["--stats-port", "0"],
+        ["--session-pool-max", "0"],
+        ["--connect-timeout", "0"],
+        ["--read-timeout", "-1"],
+        ["--tunnel-idle-timeout", "0"],
+        ["--max-body-size", "-1"],
+        ["--max-threads", "-1"],
+    ],
+)
+def test_invalid_numeric_cli_ranges_exit_2(extra_args: list[str], capsys):
+    """Out-of-range numeric CLI options must fail fast via parser.error() (exit 2)."""
+    with (
+        patch("sys.argv", ["impersonate-proxy", *extra_args]),
+        patch.dict(os.environ, {}, clear=True),
+        pytest.raises(SystemExit) as exc,
+    ):
+        impersonate_proxy.main()
+    assert exc.value.code == 2
+    assert "Invalid" in capsys.readouterr().err
+
+
+def test_config_warns_on_colonless_proxy_auth_and_malformed_allow_from(caplog):
+    """ProxyConfig warns on proxy_auth missing ':' and malformed allow_from entries."""
+    import logging
+
+    from impersonate_proxy.context import ProxyConfig
+
+    with caplog.at_level(logging.WARNING, logger="impersonate-proxy"):
+        ProxyConfig(proxy_auth="secretwithoutcolon", allow_from=("not-an-ip", "10.0.0.0/8"))
+    messages = [r.message for r in caplog.records]
+    assert any("proxy_auth does not contain ':'" in m for m in messages)
+    assert any("Ignoring malformed allow_from entry: 'not-an-ip'" in m for m in messages)
+
+
+def test_config_proxy_auth_file_cli_and_env(tmp_path):
+    """--proxy-auth-file and IMPERSONATE_PROXY_PROXY_AUTH_FILE load credentials and wire reload_sources."""
+    auth_file = tmp_path / "auth.txt"
+    auth_file.write_text("alice:s3cret\n", encoding="utf-8")
+
+    with (
+        patch("sys.argv", ["impersonate-proxy", "--proxy-auth-file", str(auth_file)]),
+        patch.dict(os.environ, {}, clear=True),
+        patch("impersonate_proxy.main.run") as mock_run,
+    ):
+        impersonate_proxy.main()
+        kwargs = mock_run.call_args[1]
+        assert kwargs["proxy_auth_users"] == ("alice:s3cret",)
+        assert kwargs["reload_sources"]["proxy_auth_file"] == str(auth_file)
+
+    with (
+        patch("sys.argv", ["impersonate-proxy"]),
+        patch.dict(os.environ, {"IMPERSONATE_PROXY_PROXY_AUTH_FILE": str(auth_file)}, clear=True),
+        patch("impersonate_proxy.main.run") as mock_run,
+    ):
+        impersonate_proxy.main()
+        assert mock_run.call_args[1]["proxy_auth_users"] == ("alice:s3cret",)
+
+
+def test_run_graceful_sigterm_drains_before_clearing_pool():
+    """SIGTERM calls server.request_shutdown() and run() waits for active_threads before clearing pool."""
+    import signal
+
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("SIGTERM not available on this platform")
+
+    from impersonate_proxy.context import ProxyContext
+
+    ctx = ProxyContext()
+    events: list[str] = []
+
+    def _serve_with_sigterm(self):
+        os.kill(os.getpid(), signal.SIGTERM)
+        assert self._shutdown_requested is True
+        ctx.stats.record_thread_started()
+        events.append("sigterm_scheduled")
+        # Release active thread on a timer so drain finishes before grace expires.
+        import threading
+
+        threading.Timer(0.1, lambda: (events.append("thread_drained"), ctx.stats.record_thread_finished())).start()
+        self.service_actions()
+        # Let serve_forever return normally once shutdown completes.
+
+    orig_clear = ctx.clear_session_pool
+
+    def _tracked_clear():
+        events.append("pool_cleared")
+        orig_clear()
+
+    with (
+        patch("socketserver.BaseServer.serve_forever", _serve_with_sigterm),
+        patch("impersonate_proxy.cert_manager.init_ca"),
+        patch.object(ctx, "clear_session_pool", _tracked_clear),
+    ):
+        impersonate_proxy.run(port=0, shutdown_grace_seconds=2.0, ctx=ctx)
+
+    # First clear happens at run() entry; final clear must follow thread_drained.
+    assert events.index("thread_drained") < len(events) - 1
+    assert events[-1] == "pool_cleared"

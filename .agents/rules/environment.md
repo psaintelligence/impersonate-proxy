@@ -19,7 +19,7 @@ uv <command>
 
 **Example (Running Tests):**
 ```bash
-UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --extra dev pytest
+UV_PROJECT_ENVIRONMENT=${HOME}/.local/venvs/impersonate-proxy UV_CACHE_DIR=/tmp/.uv-cache-impersonate-proxy UV_LINK_MODE=copy uv run --group dev pytest
 ```
 
 Failure to use this prefix may result in a `.venv` being created in the workspace, which is strictly prohibited.

@@ -1,12 +1,18 @@
-"""Session pool management for upstream curl_cffi requests."""
+"""Upstream curl_cffi session management with AsyncSession (curl_multi) pooling."""
 
+from __future__ import annotations
+
+import asyncio
 import contextlib
+import contextvars
 import ipaddress
 import logging
 import queue
+import threading
 import urllib.parse
 import warnings
-from typing import Any
+from collections.abc import AsyncIterator, Iterator
+from typing import Any, Protocol
 
 from curl_cffi import CurlOpt
 from curl_cffi import requests as cffi_requests
@@ -22,24 +28,102 @@ from impersonate_proxy.header_filter import (
 
 logger: logging.Logger = logging.getLogger("impersonate-proxy")
 
-# Safe methods retried once on a fresh session after transport-level failures:
-# no bytes reached the application layer, and repeated execution is harmless.
+# Safe methods retried once on transport-level failures: no bytes reached the
+# application layer, and repeated execution is harmless.
 _RETRYABLE_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
+
+# Per-task CURLOPT_RESOLVE override used during --block-private-ips requests so
+# concurrent coroutines sharing one AsyncSession never clobber each other.
+_RESOLVE_OPTIONS: contextvars.ContextVar[dict[CurlOpt, Any] | None] = contextvars.ContextVar(
+    "impersonate_proxy_resolve_options", default=None
+)
+
+# Client Hints that curl_cffi injects by default; explicitly suppressed on plain
+# http:// requests so high-entropy/CH headers stay HTTPS-only (matching real browsers).
+_INSECURE_HTTP_SUPPRESS_HEADERS: tuple[str, ...] = (
+    "Sec-CH-UA",
+    "Sec-CH-UA-Mobile",
+    "Sec-CH-UA-Platform",
+)
 
 # fingerprint-real deliberately overrides the HTTP/2 header order on top of an
 # impersonation profile (extra_fp={"header_order": ...}), so curl_cffi's
 # "Extra fingerprints were altered after impersonated version was set" notice
-# is expected on every such request. curl_cffi ignores its own warnings at
-# runtime (config_warnings(on=False) in its __init__); this filter keeps that
-# suppression stable if that default ever changes or a -W override re-enables
-# them. Under pytest the filter stack is reset, so pyproject.toml carries the
-# equivalent filterwarnings entry. Registered once at import: filter state is
+# is expected on every such request. Registered once at import: filter state is
 # process-global, and per-call catch_warnings() blocks are not thread-safe.
 warnings.filterwarnings("ignore", category=CurlCffiWarning, message="Extra fingerprints were altered")
 
 
+class UpstreamResponse(Protocol):
+    """Minimal synchronous response interface consumed by ``server.py``."""
+
+    status_code: int
+    headers: Any
+
+    def iter_content(self) -> Iterator[bytes]: ...
+
+    def close(self) -> None: ...
+
+
+class _ImpersonateAsyncSession(cffi_requests.AsyncSession[Any]):
+    """AsyncSession whose ``curl_options`` honors per-task ``_RESOLVE_OPTIONS`` overrides."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._base_curl_options: dict[CurlOpt, Any] = {}
+        super().__init__(*args, **kwargs)
+
+    @property
+    def curl_options(self) -> dict[CurlOpt, Any]:
+        override = _RESOLVE_OPTIONS.get()
+        return override if override is not None else self._base_curl_options
+
+    @curl_options.setter
+    def curl_options(self, value: dict[CurlOpt, Any] | None) -> None:
+        self._base_curl_options = dict(value or {})
+
+
+async def _anext_chunk(ait: AsyncIterator[bytes]) -> bytes | None:
+    """Return the next chunk from an async byte iterator, or ``None`` at EOF."""
+    try:
+        return await anext(ait)
+    except StopAsyncIteration:
+        return None
+
+
+class _AsyncStreamResponse:
+    """Adapts a streaming ``curl_cffi`` async response to ``UpstreamResponse``."""
+
+    def __init__(self, ctx: ProxyContext, loop: asyncio.AbstractEventLoop, raw_resp: Any) -> None:
+        self._ctx = ctx
+        self._loop = loop
+        self._raw_resp = raw_resp
+        self._closed = False
+        self._close_lock = threading.Lock()
+        self.status_code: int = int(raw_resp.status_code)
+        self.headers: Any = raw_resp.headers
+
+    def iter_content(self) -> Iterator[bytes]:
+        ait: AsyncIterator[bytes] = self._raw_resp.aiter_content()
+        while True:
+            chunk = asyncio.run_coroutine_threadsafe(_anext_chunk(ait), self._loop).result()
+            if chunk is None:
+                return
+            yield chunk
+
+    def close(self) -> None:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            if not self._loop.is_closed():
+                asyncio.run_coroutine_threadsafe(self._raw_resp.aclose(), self._loop).result(timeout=10.0)
+        finally:
+            self._ctx.stats.record_session_released()
+
+
 def _parse_dns_option(dns: str | None) -> tuple[list[str] | None, str | None]:
-    """Split ProxyConfig.dns into ``(dns_servers, doh_url)`` for curl_cffi.Session.
+    """Split ProxyConfig.dns into ``(dns_servers, doh_url)`` for curl_cffi.
 
     URLs starting with ``http://`` or ``https://`` are routed to ``doh_url``
     (DNS-over-HTTPS); comma-separated IP/IP:port values are passed as ``dns``.
@@ -53,45 +137,6 @@ def _parse_dns_option(dns: str | None) -> tuple[list[str] | None, str | None]:
         return None, cleaned
     servers = [s.strip() for s in cleaned.split(",") if s.strip()]
     return (servers or None), None
-
-
-def get_session(ctx: ProxyContext) -> cffi_requests.Session[Any]:
-    """Get a reused curl_cffi session from the pool or create a new one.
-
-    ``discard_cookies=True`` keeps the shared pool stateless with respect to
-    cookies so ``Set-Cookie`` responses for one client can never bleed into or
-    clobber another client's ``Cookie`` header. ``trust_env=False`` prevents
-    the proxy from accidentally looping through ambient ``HTTP_PROXY`` /
-    ``HTTPS_PROXY`` variables; egress proxying is configured explicitly via
-    ``--upstream-proxy``. ``curl_share`` shares only DNS and TLS session caches
-    across pooled threads (never cookies or connections).
-    """
-    ctx.stats.record_session_leased()
-    try:
-        return ctx.session_pool.get_nowait()
-    except queue.Empty:
-        dns_servers, doh_url = _parse_dns_option(ctx.config.dns)
-        return cffi_requests.Session(
-            impersonate=ctx.config.impersonate,
-            discard_cookies=True,
-            trust_env=False,
-            curl_share=ctx.get_curl_share(),
-            dns=dns_servers,
-            doh_url=doh_url,
-        )
-
-
-def release_session(ctx: ProxyContext, session: cffi_requests.Session[Any], *, healthy: bool = True) -> None:
-    """Release a session back to the pool if healthy; otherwise close and discard."""
-    ctx.stats.record_session_released()
-    if healthy:
-        try:
-            ctx.session_pool.put_nowait(session)
-            return
-        except queue.Full:
-            pass
-    with contextlib.suppress(Exception):
-        session.close()
 
 
 def _build_resolve_entries(url: str, resolve_ips: list[str]) -> list[str] | None:
@@ -119,17 +164,17 @@ def _build_resolve_entries(url: str, resolve_ips: list[str]) -> list[str] | None
     return [f"-{host}:{port}", f"+{host}:{port}:{formatted_ips}"]
 
 
-def _issue_request(
+def _prepare_request_kwargs(
     ctx: ProxyContext,
-    session: cffi_requests.Session[Any],
     method: str,
     url: str,
     headers: dict[str, str],
     body: bytes | None,
     allow_redirects: bool,
     resolve_ips: list[str] | None = None,
-) -> cffi_requests.Response:
-    """Issue one request on the given session and wire its close() to the pool."""
+) -> tuple[dict[str, Any], list[str] | None]:
+    """Prepare ``AsyncSession.request`` keyword arguments and optional ``CURLOPT_RESOLVE`` pins."""
+    is_https = url.lower().startswith("https://")
     if ctx.config.header_mode == "passthrough":
         fp = None
         out_headers = dict(headers)
@@ -137,8 +182,8 @@ def _issue_request(
         fp = fingerprint_for(ctx.config.impersonate) if ctx.config.fingerprint_real else None
         out_headers = cffi_defaults_headers(headers)
         if fp is not None:
-            out_headers.update(fp.to_headers())
-    extra_fp = {"header_order": fp.header_order} if fp is not None and fp.header_order else None
+            out_headers.update(fp.to_headers(secure_context=is_https))
+    extra_fp = {"header_order": fp.header_order} if (is_https and fp is not None and fp.header_order) else None
     if ctx.config.strip_client_leak_headers:
         out_headers = strip_leak_headers(out_headers)
     logger.debug(
@@ -153,6 +198,10 @@ def _issue_request(
         # max-age=0` at the end of its default header list). Setting None tells
         # curl_cffi/libcurl to omit the header rather than emitting a default.
         request_headers["Cache-Control"] = None
+        if not is_https:
+            # Withhold Client Hints on insecure http:// requests to match browsers.
+            for ch_name in _INSECURE_HTTP_SUPPRESS_HEADERS:
+                request_headers[ch_name] = None
     proxies = (
         {"http": ctx.config.upstream_proxy, "https": ctx.config.upstream_proxy} if ctx.config.upstream_proxy else None
     )
@@ -160,46 +209,188 @@ def _issue_request(
     resolve_entries = (
         _build_resolve_entries(url, resolve_ips) if resolve_ips and not ctx.config.upstream_proxy else None
     )
-    prev_curl_options: dict[CurlOpt, Any] = dict(session.curl_options or {})
-    if resolve_entries:
-        merged_options: dict[CurlOpt, Any] = dict(prev_curl_options)
-        merged_options[CurlOpt.RESOLVE] = resolve_entries
-        session.curl_options = merged_options
-    try:
-        # curl_cffi's stubs leave Session.request's return type unannotated; pin it
-        # so the rest of this module is fully typed.
-        resp: cffi_requests.Response = session.request(  # pyright: ignore[reportUnknownMemberType]
-            method=method,  # pyright: ignore[reportArgumentType]  # curl_cffi's HttpMethod literal is narrower than the HTTP method grammar it accepts at runtime
-            url=url,
-            headers=request_headers,
-            data=body,
-            timeout=timeout,
-            proxies=proxies,  # pyright: ignore[reportArgumentType]  # curl_cffi's ProxySpec TypedDict stub rejects the runtime-accepted scheme-keyed dict
-            allow_redirects=allow_redirects,
-            stream=True,
-            extra_fp=extra_fp,  # pyright: ignore[reportArgumentType]  # curl_cffi's ExtraFpDict stub keys are stricter than the documented runtime dict
+    req_kwargs: dict[str, Any] = {
+        "method": method,
+        "url": url,
+        "headers": request_headers,
+        "data": body,
+        "timeout": timeout,
+        "proxies": proxies,
+        "allow_redirects": allow_redirects,
+        "stream": True,
+        "extra_fp": extra_fp,
+    }
+    return req_kwargs, resolve_entries
+
+
+class AsyncUpstreamPool:
+    """Background ``asyncio`` loop hosting a shared ``curl_cffi.AsyncSession`` (``curl_multi``).
+
+    Unlike synchronous ``Session.request(stream=True)`` — which duplicates the
+    easy handle per request and prevents connection pooling — ``AsyncSession``
+    reuses upstream TCP connections and HTTP/2 streams across concurrent
+    requests while keeping cookies strictly isolated (``discard_cookies=True``).
+    """
+
+    def __init__(self, ctx: ProxyContext) -> None:
+        self._ctx = ctx
+        self._loop = asyncio.new_event_loop()
+        self._ready = threading.Event()
+        self._closed = False
+        self._close_lock = threading.Lock()
+        self._session: _ImpersonateAsyncSession | None = None
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name="impersonate-upstream-loop",
+            daemon=True,
         )
-    finally:
-        if resolve_entries:
-            session.curl_options = prev_curl_options
-    orig_close = resp.close
-    session_released = False
+        self._thread.start()
+        self._ready.wait()
 
-    def custom_close() -> None:
-        nonlocal session_released
-        healthy = True
+    def _run_loop(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._ready.set()
         try:
-            orig_close()
-        except Exception:
-            healthy = False
-            raise
+            self._loop.run_forever()
         finally:
-            if not session_released:
-                release_session(ctx, session, healthy=healthy)
-                session_released = True
+            pending = asyncio.all_tasks(self._loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                with contextlib.suppress(Exception):
+                    self._loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            self._loop.close()
 
-    resp.close = custom_close
-    return resp
+    async def _ensure_session(self) -> _ImpersonateAsyncSession:
+        if self._session is None:
+            dns_servers, doh_url = _parse_dns_option(self._ctx.config.dns)
+            self._session = _ImpersonateAsyncSession(
+                impersonate=self._ctx.config.impersonate,
+                discard_cookies=True,
+                trust_env=False,
+                max_clients=max(1, self._ctx.session_pool_max),
+                curl_share=self._ctx.get_curl_share(),
+                dns=dns_servers,
+                doh_url=doh_url,
+            )
+        return self._session
+
+    async def _do_async_request(
+        self,
+        req_kwargs: dict[str, Any],
+        resolve_entries: list[str] | None,
+    ) -> Any:
+        session = await self._ensure_session()
+        if resolve_entries:
+            token = _RESOLVE_OPTIONS.set({CurlOpt.RESOLVE: resolve_entries})
+            try:
+                return await session.request(**req_kwargs)
+            finally:
+                _RESOLVE_OPTIONS.reset(token)
+        return await session.request(**req_kwargs)
+
+    def request(
+        self,
+        req_kwargs: dict[str, Any],
+        resolve_entries: list[str] | None = None,
+    ) -> _AsyncStreamResponse:
+        """Issue one streaming upstream request on the background event loop."""
+        fut = asyncio.run_coroutine_threadsafe(
+            self._do_async_request(req_kwargs, resolve_entries),
+            self._loop,
+        )
+        raw_resp = fut.result()
+        return _AsyncStreamResponse(self._ctx, self._loop, raw_resp)
+
+    async def _close_session(self) -> None:
+        if self._session is not None:
+            session = self._session
+            self._session = None
+            await session.close()
+
+    def close(self) -> None:
+        """Close the underlying ``AsyncSession``, stop the event loop, and join its thread."""
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+        if not self._loop.is_closed():
+            with contextlib.suppress(Exception):
+                asyncio.run_coroutine_threadsafe(self._close_session(), self._loop).result(timeout=5.0)
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        if threading.current_thread() is not self._thread:
+            self._thread.join(timeout=3.0)
+
+
+def get_async_pool(ctx: ProxyContext) -> AsyncUpstreamPool:
+    """Return the context's lazily initialized ``AsyncUpstreamPool``."""
+    with ctx._async_pool_lock:  # pyright: ignore[reportPrivateUsage]
+        pool: AsyncUpstreamPool | None = ctx._async_pool  # pyright: ignore[reportPrivateUsage]
+        if pool is None:
+            pool = AsyncUpstreamPool(ctx)
+            ctx._async_pool = pool  # pyright: ignore[reportPrivateUsage]
+        return pool
+
+
+def get_session(ctx: ProxyContext) -> cffi_requests.Session[Any]:
+    """Legacy sync helper: get a reused curl_cffi session from ``ctx.session_pool``.
+
+    Retained for backwards compatibility with direct callers; proxy request
+    forwarding uses :class:`AsyncUpstreamPool` for true upstream keep-alive.
+    """
+    ctx.stats.record_session_leased()
+    try:
+        return ctx.session_pool.get_nowait()
+    except queue.Empty:
+        dns_servers, doh_url = _parse_dns_option(ctx.config.dns)
+        return cffi_requests.Session(
+            impersonate=ctx.config.impersonate,
+            discard_cookies=True,
+            trust_env=False,
+            curl_share=ctx.get_curl_share(),
+            dns=dns_servers,
+            doh_url=doh_url,
+        )
+
+
+def release_session(ctx: ProxyContext, session: cffi_requests.Session[Any], *, healthy: bool = True) -> None:
+    """Legacy sync helper: return a session to ``ctx.session_pool`` or close it."""
+    ctx.stats.record_session_released()
+    if healthy:
+        try:
+            ctx.session_pool.put_nowait(session)
+            return
+        except queue.Full:
+            pass
+    with contextlib.suppress(Exception):
+        session.close()
+
+
+def _issue_request(
+    ctx: ProxyContext,
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: bytes | None,
+    allow_redirects: bool,
+    resolve_ips: list[str] | None = None,
+) -> UpstreamResponse:
+    """Issue one streaming request through the shared ``AsyncUpstreamPool``."""
+    req_kwargs, resolve_entries = _prepare_request_kwargs(
+        ctx,
+        method,
+        url,
+        headers,
+        body,
+        allow_redirects,
+        resolve_ips=resolve_ips,
+    )
+    ctx.stats.record_session_leased()
+    try:
+        return get_async_pool(ctx).request(req_kwargs, resolve_entries=resolve_entries)
+    except Exception:
+        ctx.stats.record_session_released()
+        raise
 
 
 def do_request(
@@ -210,22 +401,19 @@ def do_request(
     body: bytes | None,
     allow_redirects: bool = False,
     resolve_ips: list[str] | None = None,
-) -> cffi_requests.Response | None:
-    """Issue a request via curl_cffi with TLS impersonation using ProxyContext.
+) -> UpstreamResponse | None:
+    """Issue a request via curl_cffi with TLS impersonation and upstream keep-alive.
 
-    Transport-level failures are retried once on a fresh session for safe
-    methods (GET/HEAD/OPTIONS): a pooled session can be left unusable by a
-    raced prior close inside curl_cffi (libcurl error 43 under concurrent
-    load), and the failed attempt never produced a response.
+    Transport-level failures are retried once for safe methods
+    (``GET``/``HEAD``/``OPTIONS``) when the failed attempt never produced a
+    response.
     """
     attempts = 2 if method.upper() in _RETRYABLE_METHODS else 1
     for attempt in range(attempts):
-        session = get_session(ctx)
         try:
-            return _issue_request(ctx, session, method, url, headers, body, allow_redirects, resolve_ips=resolve_ips)
+            return _issue_request(ctx, method, url, headers, body, allow_redirects, resolve_ips=resolve_ips)
         except Exception as e:
             logger.error(f"Upstream request failed for {ctx.show_identifying(url)}: {ctx.format_error(e)}")
-            release_session(ctx, session, healthy=False)
             if attempt + 1 < attempts:
-                logger.debug(f"Retrying {method} {ctx.show_identifying(url)} on a fresh session")
+                logger.debug(f"Retrying {method} {ctx.show_identifying(url)} on upstream pool")
     return None

@@ -383,57 +383,105 @@ class TestProxyHTTP:
             proxy_ctx.config.quiet = False
 
     def test_upstream_proxy_configuration(self):
-        """Verify that upstream_proxy is passed to curl_cffi request call."""
-        from unittest.mock import patch
-
+        """Verify that upstream_proxy and timeouts are prepared for curl_cffi AsyncSession."""
         from impersonate_proxy.context import ProxyConfig, ProxyContext
-        from impersonate_proxy.session_pool import do_request
+        from impersonate_proxy.session_pool import _prepare_request_kwargs
 
         ctx = ProxyContext(
             ProxyConfig(upstream_proxy="http://parent.proxy:8080", connect_timeout=5.0, read_timeout=60.0)
         )
-        with patch("impersonate_proxy.session_pool.get_session") as mock_get_session:
-            mock_sess = mock_get_session.return_value
-            do_request(ctx, "GET", "http://example.com", {"Host": "example.com"}, None)
-            mock_sess.request.assert_called_once()
-            call_kwargs = mock_sess.request.call_args[1]
-            assert call_kwargs["proxies"] == {"http": "http://parent.proxy:8080", "https": "http://parent.proxy:8080"}
-            assert call_kwargs["timeout"] == (5.0, 60.0)
+        call_kwargs, resolve_entries = _prepare_request_kwargs(
+            ctx, "GET", "http://example.com", {"Host": "example.com"}, None, False
+        )
+        assert call_kwargs["proxies"] == {"http": "http://parent.proxy:8080", "https": "http://parent.proxy:8080"}
+        assert call_kwargs["timeout"] == (5.0, 60.0)
+        assert resolve_entries is None
 
     def test_passthrough_skips_fingerprint_and_extra_fp(self):
-        """In passthrough mode, do_request must forward client headers untouched
-        and must not inject extra_fp header_order or Cache-Control suppression."""
-        from unittest.mock import patch
-
+        """In passthrough mode, _prepare_request_kwargs forwards client headers untouched
+        and omits extra_fp header_order, Cache-Control, and Client Hint suppression."""
         from impersonate_proxy.context import ProxyConfig, ProxyContext
-        from impersonate_proxy.session_pool import do_request
+        from impersonate_proxy.session_pool import _prepare_request_kwargs
 
         ctx = ProxyContext(ProxyConfig(header_mode="passthrough", fingerprint_real=True))
         client_headers = {"User-Agent": "custom-client/1.0", "X-Custom": "1"}
-        with patch("impersonate_proxy.session_pool.get_session") as mock_get_session:
-            mock_sess = mock_get_session.return_value
-            do_request(ctx, "GET", "http://example.com", client_headers, None)
-            mock_sess.request.assert_called_once()
-            call_kwargs = mock_sess.request.call_args[1]
-            assert call_kwargs["headers"] == client_headers
-            assert call_kwargs["extra_fp"] is None
+        call_kwargs, _ = _prepare_request_kwargs(ctx, "GET", "http://example.com", client_headers, None, False)
+        assert call_kwargs["headers"] == client_headers
+        assert call_kwargs["extra_fp"] is None
 
     def test_cffi_defaults_suppresses_profile_cache_control(self):
-        """In cffi-defaults mode, do_request passes Cache-Control=None so curl_cffi
-        omits profile-default capture artifacts (e.g. chrome152 cache-control: max-age=0)."""
-        from unittest.mock import patch
-
+        """In cffi-defaults mode, HTTPS requests suppress Cache-Control and include full CH + header_order."""
         from impersonate_proxy.context import ProxyConfig, ProxyContext
-        from impersonate_proxy.session_pool import do_request
+        from impersonate_proxy.session_pool import _prepare_request_kwargs
 
         ctx = ProxyContext(ProxyConfig(header_mode="cffi-defaults", fingerprint_real=True))
-        with patch("impersonate_proxy.session_pool.get_session") as mock_get_session:
-            mock_sess = mock_get_session.return_value
-            do_request(ctx, "GET", "https://example.com/", {"User-Agent": "bot/1.0"}, None)
-            call_kwargs = mock_sess.request.call_args[1]
-            assert call_kwargs["headers"]["Cache-Control"] is None
-            assert call_kwargs["extra_fp"] is not None
-            assert "header_order" in call_kwargs["extra_fp"]
+        call_kwargs, _ = _prepare_request_kwargs(
+            ctx, "GET", "https://example.com/", {"User-Agent": "bot/1.0"}, None, False
+        )
+        assert call_kwargs["headers"]["Cache-Control"] is None
+        assert "Sec-CH-UA-Full-Version-List" in call_kwargs["headers"]
+        assert call_kwargs["extra_fp"] is not None
+        assert "header_order" in call_kwargs["extra_fp"]
+
+    def test_plain_http_omits_client_hints_while_https_includes_them(self):
+        """Plain http:// requests must omit Sec-CH-UA* (and suppress defaults) to match browsers."""
+        from impersonate_proxy.context import ProxyConfig, ProxyContext
+        from impersonate_proxy.session_pool import _prepare_request_kwargs
+
+        ctx = ProxyContext(ProxyConfig(header_mode="cffi-defaults", fingerprint_real=True))
+        http_kwargs, _ = _prepare_request_kwargs(
+            ctx, "GET", "http://example.com/", {"User-Agent": "bot/1.0"}, None, False
+        )
+        https_kwargs, _ = _prepare_request_kwargs(
+            ctx, "GET", "https://example.com/", {"User-Agent": "bot/1.0"}, None, False
+        )
+        assert http_kwargs["headers"]["Sec-CH-UA"] is None
+        assert http_kwargs["headers"]["Sec-CH-UA-Mobile"] is None
+        assert http_kwargs["headers"]["Sec-CH-UA-Platform"] is None
+        assert "Sec-CH-UA-Full-Version-List" not in http_kwargs["headers"]
+        assert http_kwargs["extra_fp"] is None
+        assert "Sec-CH-UA-Full-Version-List" in https_kwargs["headers"]
+        assert https_kwargs["extra_fp"] is not None
+
+    def test_upstream_tcp_connection_reused_across_requests(self):
+        """Sequential requests through AsyncUpstreamPool must reuse one upstream TCP connection."""
+        accept_count = 0
+        accept_lock = threading.Lock()
+
+        class _CountingHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                pass
+
+            def setup(self):
+                nonlocal accept_count
+                with accept_lock:
+                    accept_count += 1
+                super().setup()
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"OK")
+
+        upstream = _ThreadingUpstream(("127.0.0.1", 0), _CountingHandler)
+        uport = upstream.server_address[1]
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        ctx = ProxyContext(ProxyConfig(quiet=True))
+        server, proxy_url = _start_proxy_with_ctx(ctx)
+        try:
+            for i in range(5):
+                r = requests.get(f"http://127.0.0.1:{uport}/reuse-{i}", proxies={"http": proxy_url}, timeout=10)
+                assert r.status_code == 200
+                assert r.text == "OK"
+            assert accept_count == 1, f"Expected 1 reused upstream TCP connection, got {accept_count}"
+        finally:
+            server.shutdown()
+            ctx.clear_session_pool()
+            upstream.shutdown()
+            upstream.server_close()
 
     def test_pooled_sessions_do_not_bleed_or_clobber_cookies(self, upstream_server):
         """Set-Cookie from one request must never bleed into or overwrite another
@@ -772,3 +820,28 @@ class TestHealthcheck:
         finally:
             server.shutdown()
             ctx.clear_session_pool()
+
+    @pytest.mark.parametrize(
+        "bad_url",
+        [
+            "http://0177.0.0.1/",
+            "http://127.1/",
+            "http://2130706433/",
+            "http://example.com:99999/",
+            "http://example.com:abc/",
+            "http://127.0.0.1\\@example.com/",
+        ],
+    )
+    def test_plain_http_rejects_invalid_authority_and_port(self, proxy_server, bad_url: str):
+        """Plain-HTTP requests must enforce the same host/port validation as CONNECT."""
+        host, port = proxy_server.split("//")[1].split(":")
+        with socket.create_connection((host, int(port)), timeout=10) as s:
+            s.sendall(f"GET {bad_url} HTTP/1.1\r\nHost: example.com\r\n\r\n".encode())
+            resp = s.recv(4096)
+        assert b"400" in resp.split(b"\r\n", 1)[0]
+
+    def test_threading_http_server_backlog_raised(self):
+        """ThreadingHTTPServer must use a listen backlog >= 128 to absorb connection bursts."""
+        from impersonate_proxy.server import ThreadingHTTPServer
+
+        assert ThreadingHTTPServer.request_queue_size >= 128
