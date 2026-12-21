@@ -4,7 +4,7 @@
 [![Python](https://img.shields.io/pypi/pyversions/impersonate-proxy.svg)](https://pypi.org/project/impersonate-proxy/)
 [![Tests](https://github.com/psaintelligence/impersonate-proxy/actions/workflows/project-tests.yml/badge.svg?branch=main)](https://github.com/psaintelligence/impersonate-proxy/actions/workflows/project-tests.yml)
 [![Docs](https://github.com/psaintelligence/impersonate-proxy/actions/workflows/docs.yml/badge.svg?branch=main)](https://github.com/psaintelligence/impersonate-proxy/actions/workflows/docs.yml)
-[![License](https://img.shields.io/github/license/psaintelligence/impersonate-proxy.svg)](https://github.com/psaintelligence/impersonate-proxy/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/psaintelligence/impersonate-proxy/blob/main/LICENSE)
 <img src="docs/docs/assets/img/logo.jpg" align="right" width="140" style="margin-left: 20px; margin-bottom: 20px;" alt="impersonate-proxy logo">
 
 HTTP/HTTPS proxy that impersonates browser TLS fingerprints using [curl_cffi](https://github.com/lexiforest/curl_cffi) that can be effective in avoiding blocks against non-browser clients.
