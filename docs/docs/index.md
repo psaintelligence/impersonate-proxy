@@ -1,4 +1,4 @@
-# PSA Intelligence Impersonate Proxy
+# Impersonate Proxy
 
 [![pypi](https://img.shields.io/pypi/v/impersonate-proxy.svg)](https://pypi.org/project/impersonate-proxy/)
 [![python](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14-blue.svg)](https://github.com/psaintelligence/impersonate-proxy/)
@@ -9,7 +9,7 @@
 HTTP/HTTPS proxy that impersonates browser TLS fingerprints using [curl_cffi](https://github.com/lexiforest/curl_cffi) that can be effective in avoiding blocks against non-browser clients.
 
 !!! note "Attribution"
-    This project started as a fork of [hauxir/tls-impersonate-proxy](https://github.com/hauxir/tls-impersonate-proxy) and has now evolved beyond a pull request to merge.  This **impersonate-proxy** project is maintained at [psaintelligence/impersonate-proxy](https://github.com/psaintelligence/impersonate-proxy).
+    This project started as a fork of [hauxir/tls-impersonate-proxy](https://github.com/hauxir/tls-impersonate-proxy) and has now evolved beyond a pull request to merge.  This **impersonate-proxy** project is maintained by **[PSA Intelligence Pte Ltd](https://www.psaintelligence.com)** at [psaintelligence/impersonate-proxy](https://github.com/psaintelligence/impersonate-proxy).
 
 Pypi: [pypi.org/project/impersonate-proxy](https://pypi.org/project/impersonate-proxy/)
 
