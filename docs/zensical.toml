@@ -1,11 +1,11 @@
 [project]
 site_name = "PSA Intelligence Impersonate Proxy"
 site_url = "https://psaintelligence.github.io/impersonate-proxy/"
-site_author = "ndejong"
+site_author = "PSA Intelligence Pte Ltd"
 site_description = "HTTP/HTTPS proxy that impersonates browser TLS fingerprints (JA3/JA4) using curl_cffi"
 repo_url = "https://github.com/psaintelligence/impersonate-proxy"
 repo_name = "psaintelligence/impersonate-proxy"
-copyright = "Copyright &copy; 2026 PSA Intelligence"
+copyright = "Copyright &copy; 2026 PSA Intelligence Pte Ltd"
 docs_dir = "docs"
 extra_css = ["assets/css/extra.css"]
 extra_javascript = ["assets/js/extra.js"]
